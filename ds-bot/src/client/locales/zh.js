@@ -2580,6 +2580,7 @@ export const ZH = {
   "Tool prefixes": "工具前缀",
   "Plugin registries": "插件收录仓库",
   "Community plugins": "社区插件",
+  "Custom plugin": "自定义插件",
   "Search plugins…": "搜索插件…",
   "All sources": "全部来源",
   "Official": "官方",

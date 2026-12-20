@@ -2795,6 +2795,7 @@ export const KO = {
   "Tool prefixes": "도구 접두사",
   "Plugin registries": "플러그인 레지스트리",
   "Community plugins": "커뮤니티 플러그인",
+  "Custom plugin": "사용자 지정 플러그인",
   "Search plugins…": "플러그인 검색…",
   "All sources": "모든 소스",
   "Official": "공식",

@@ -730,7 +730,7 @@ function format1InstallSpec(pkgName, versions) {
       const parsed = new URL(urlText)
       const suffix = subpath ? `&path:${subpath}` : ''
       if (parsed.hostname.toLowerCase() === 'github.com') {
-        const parts = parsed.pathname.replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '').split('/')
+        const parts = parsed.pathname.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '').split('/')
         if (
           parts.length === 2
           && GITHUB_SLUG_RE.test(parts[0]) && parts[0] !== '.' && parts[0] !== '..'

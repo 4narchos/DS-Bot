@@ -2795,6 +2795,7 @@ export const DE = {
   "Tool prefixes": "Tool-Präfixe",
   "Plugin registries": "Plugin-Register",
   "Community plugins": "Community-Plugins",
+  "Custom plugin": "Benutzerdefiniertes Plugin",
   "Search plugins…": "Plugins suchen…",
   "All sources": "Alle Quellen",
   "Official": "Offiziell",

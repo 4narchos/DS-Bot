@@ -368,8 +368,8 @@ test('PluginsPage preserves AddCustomSection form on error and handles !managerA
   await flush()
   assert.equal(copied[0], 'dsh plugin add dsh-ego-browser')
 
-  // Add plugin subview: failed save shows error and preserves input value instead of clearing.
-  findAll(tree, n => n.type === 'button' && textOf(n) === 'Add plugin')[0].props.onClick()
+  // Custom plugin subview: failed save shows error and preserves input value instead of clearing.
+  findAll(tree, n => n.type === 'button' && textOf(n) === 'Custom')[0].props.onClick()
   tree = draw()
   const pkgInput = findAll(tree, n => n.type === 'input' && n.props['aria-label'] === 'Package or repository')[0]
   pkgInput.props.onChange({ target: { value: 'my-dsh-plugin' } })
@@ -587,7 +587,7 @@ test('PluginsPage allows disabling failed MCP plugins via desired state and disa
     actions: { pluginsList: () => new Promise(r => { resolveList = r }) },
   })
   let pendingTree = pending.draw()
-  findAll(pendingTree, n => n.type === 'button' && textOf(n) === 'Add plugin')[0].props.onClick()
+  findAll(pendingTree, n => n.type === 'button' && textOf(n) === 'Custom')[0].props.onClick()
   pendingTree = pending.draw()
   const submitBtn = findAll(pendingTree, n => n.type === 'button' && n.props?.type === 'submit')[0]
   assert.equal(submitBtn.props.disabled, true)
@@ -639,7 +639,7 @@ test('PluginsPage hides uninstalled engine bundles and internal DSH profile/suba
   const emptyTree = emptyMount.draw()
   const emptyText = textOf(emptyTree)
   assert.doesNotMatch(emptyText, /ACP Profile|Agent Team|Subagent Core|Developer Tools|Headless Profile|DS Bot Engine/)
-  assert.match(emptyText, /Add plugin/)
+  assert.match(emptyText, /Custom/)
   // With only the browser plugins left, a filter would show the same list either way; none of
   // the hidden engine bundles brings an "Other" back.
   assert.equal(findAll(emptyTree, n => n.props?.className === 'bt-plg-cats').length, 0)
@@ -1252,10 +1252,12 @@ test('PluginsPage supports search, multi-source filtering, >6 direct display wit
   assert.equal(discoverTiles.length, 26, 'clicking Show more loads remaining plugins')
 
   // 2. Double-quoted cross-shell CLI command copy works for pinned github:...&path:... specs,
-  // while unrestricted `&` command-chaining specs expose no copy button.
+  // while unrestricted `&` or leading-flag `-` specs expose no copy button; tiles stay clean
+  // (no noisy Sidebar tags, descriptions, or author walls in the catalog grid).
   const threadTile = discoverTiles.find(t => textOf(t).includes('Thread Map'))
   assert.ok(threadTile)
-  assert.ok(findAll(threadTile, n => n.type === 'span' && n.props?.className === 'bt-tag' && textOf(n) === 'Sidebar').length === 1)
+  assert.equal(findAll(threadTile, n => n.type === 'span' && n.props?.className === 'bt-tag' && textOf(n) === 'Sidebar').length, 0)
+  assert.doesNotMatch(textOf(threadTile), /Branching timeline sidebar app|Fei-Craft/)
   const copyBtn = findAll(threadTile, n => n.type === 'button' && textOf(n).includes('Copy install command'))[0]
   assert.ok(copyBtn, '&path: pinned GitHub plugin exposes double-quoted copy install command')
   copyBtn.props.onClick()
@@ -1288,14 +1290,23 @@ test('PluginsPage supports search, multi-source filtering, >6 direct display wit
   tree = draw()
   assert.equal(findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile').length, 14)
 
-  // 5. Add plugin subview shows generic Plugin registries management without hardcoded third-party presets.
-  const addBtn = findAll(tree, n => n.type === 'button' && textOf(n).includes('Add plugin'))[0]
+  // 5. Custom plugin subview defaults to a single clean package input (Advanced options collapsed)
+  // and shows generic Plugin registries without hardcoded third-party presets or raw built-in URLs.
+  const addBtn = findAll(tree, n => n.type === 'button' && textOf(n).includes('Custom'))[0]
   addBtn.props.onClick()
   tree = draw()
   const addText = textOf(tree)
+  assert.match(addText, /Custom plugin/)
   assert.match(addText, /Plugin registries/)
   assert.match(addText, /Example Community Index/)
-  assert.doesNotMatch(addText, /Community registries/)
+  assert.doesNotMatch(addText, /Community registries|Official registry|Tool prefixes|Browser slot/)
+  // Expanding Advanced reveals Type / Slot / Tool prefixes without dropping capabilities.
+  const advToggle = findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-plg-adv-toggle')[0]
+  assert.ok(advToggle)
+  advToggle.props.onClick()
+  tree = draw()
+  assert.match(textOf(tree), /Tool prefixes/)
+  assert.match(textOf(tree), /Browser slot/)
   const sourceForm = findAll(tree, n => n.type === 'form' && n.props?.className === 'bt-plg-source-form')[0]
   assert.ok(sourceForm)
   const inputs = findAll(sourceForm, n => n.type === 'input')
@@ -1314,10 +1325,12 @@ test('PluginsPage supports search, multi-source filtering, >6 direct display wit
 test('PluginsPage splits official Recommended plugins from Community plugins and blocks third-party featured spoofing', async () => {
   const splitView = {
     ...SAMPLE_VIEW,
+    managerAvailable: false,
     plugins: [
       SAMPLE_VIEW.plugins[0], // builtin:bot-browser
       {
         id: 'dsh:ds-bot-plugin-pomodoro-timer', name: 'Pomodoro Sit Timer', description: 'Official sidebar timer',
+        author: 'Fei-Craft',
         category: 'productivity', slot: null, kind: 'dsh', installed: false, enabled: false, active: false,
         status: 'unavailable', builtin: false, featured: true, sourceId: 'official', sourceName: 'DS Bot Official Registry',
         packageName: 'ds-bot-plugin-pomodoro-timer',
@@ -1345,6 +1358,7 @@ test('PluginsPage splits official Recommended plugins from Community plugins and
         category: 'tools', slot: null, kind: 'dsh', installed: false, enabled: false, active: false,
         status: 'unavailable', builtin: false, featured: true, sourceId: 'src-community', sourceName: 'Third Party Market',
         packageName: 'spoofed-third-party',
+        installSpec: '--registry=https://evil.example.org',
       },
     ],
   }
@@ -1352,6 +1366,9 @@ test('PluginsPage splits official Recommended plugins from Community plugins and
   draw()
   await flush()
   let tree = draw()
+
+  // Small catalog (<=12) omits the redundant inline search input (top Settings ⌘K handles search).
+  assert.equal(findAll(tree, n => n.type === 'input' && n.props?.className?.includes('bt-plg-search-input')).length, 0)
 
   const recSection = findAll(tree, n => n.type === 'section' && n.props?.['data-section'] === 'recommended')[0]
   const comSection = findAll(tree, n => n.type === 'section' && n.props?.['data-section'] === 'community')[0]
@@ -1363,6 +1380,7 @@ test('PluginsPage splits official Recommended plugins from Community plugins and
   assert.match(recText, /Recommended/)
   assert.match(recText, /Pomodoro Sit Timer/)
   assert.match(recText, /Timezone Guard/)
+  assert.doesNotMatch(recText, /Official sidebar timer|Fei-Craft/, 'catalog tiles omit description/author text walls')
   assert.doesNotMatch(recText, /Starboard|DS Headbot|Spoofed Market Plugin/)
 
   assert.match(comText, /Community plugins/)
@@ -1370,6 +1388,20 @@ test('PluginsPage splits official Recommended plugins from Community plugins and
   assert.match(comText, /DS Headbot/)
   assert.match(comText, /Spoofed Market Plugin/, 'third-party featured:true must be demoted into Community plugins')
   assert.doesNotMatch(comText, /Pomodoro Sit Timer|Timezone Guard/)
+
+  // Leading-dash spec exposes no Copy install command (matches host CLI flag-injection guard).
+  const spoofTile = findAll(comSection, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('Spoofed Market Plugin'))[0]
+  assert.ok(spoofTile)
+  assert.equal(findAll(spoofTile, n => n.type === 'button' && textOf(n).includes('Copy install command')).length, 0)
+
+  // Clicking a tile still displays full description and author cleanly in the Detail subview.
+  const pomBtn = findAll(recSection, n => n.type === 'button' && n.props?.className === 'bt-plg-main' && textOf(n).includes('Pomodoro Sit Timer'))[0]
+  pomBtn.props.onClick()
+  tree = draw()
+  assert.match(textOf(tree), /Official sidebar timer/)
+  assert.match(textOf(tree), /Fei-Craft/)
+  findAll(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Back')[0].props.onClick()
+  tree = draw()
 
   // Filtering to the third-party source hides the empty Recommended section cleanly.
   const sourceGroup = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-sources')[0]
@@ -1379,14 +1411,4 @@ test('PluginsPage splits official Recommended plugins from Community plugins and
   tree = draw()
   assert.equal(findAll(tree, n => n.type === 'section' && n.props?.['data-section'] === 'recommended').length, 0)
   assert.equal(findAll(tree, n => n.type === 'section' && n.props?.['data-section'] === 'community').length, 1)
-
-  // Resetting source and searching for an official recommended plugin hides empty Community section.
-  const allSrcBtn = findAll(findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-sources')[0], n => n.type === 'button' && textOf(n) === 'All sources')[0]
-  allSrcBtn.props.onClick()
-  tree = draw()
-  const searchInput = findAll(tree, n => n.type === 'input' && n.props?.className?.includes('bt-plg-search-input'))[0]
-  searchInput.props.onChange({ target: { value: 'pomodoro' } })
-  tree = draw()
-  assert.equal(findAll(tree, n => n.type === 'section' && n.props?.['data-section'] === 'recommended').length, 1)
-  assert.equal(findAll(tree, n => n.type === 'section' && n.props?.['data-section'] === 'community').length, 0)
 })

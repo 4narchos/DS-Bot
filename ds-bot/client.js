@@ -2636,6 +2636,7 @@ var init_zh = __esm({
       "Tool prefixes": "工具前缀",
       "Plugin registries": "插件收录仓库",
       "Community plugins": "社区插件",
+      "Custom plugin": "自定义插件",
       "Search plugins…": "搜索插件…",
       "All sources": "全部来源",
       "Official": "官方",
@@ -7086,6 +7087,7 @@ var init_ja = __esm({
       "Tool prefixes": "ツール プレフィックス",
       "Plugin registries": "プラグイン レジストリ",
       "Community plugins": "コミュニティ プラグイン",
+      "Custom plugin": "カスタムプラグイン",
       "Search plugins…": "プラグインを検索…",
       "All sources": "すべてのソース",
       "Official": "公式",
@@ -11807,6 +11809,7 @@ var init_ko = __esm({
       "Tool prefixes": "도구 접두사",
       "Plugin registries": "플러그인 레지스트리",
       "Community plugins": "커뮤니티 플러그인",
+      "Custom plugin": "사용자 지정 플러그인",
       "Search plugins…": "플러그인 검색…",
       "All sources": "모든 소스",
       "Official": "공식",
@@ -16529,6 +16532,7 @@ var init_es = __esm({
       "Tool prefixes": "Prefijos de herramientas",
       "Plugin registries": "Registros de plugins",
       "Community plugins": "Plugins de la comunidad",
+      "Custom plugin": "Plugin personalizado",
       "Search plugins…": "Buscar plugins…",
       "All sources": "Todas las fuentes",
       "Official": "Oficial",
@@ -21207,6 +21211,7 @@ var init_fr = __esm({
       "Tool prefixes": "Préfixes d’outils",
       "Plugin registries": "Registres d’extensions",
       "Community plugins": "Plugins communautaires",
+      "Custom plugin": "Plugin personnalisé",
       "Search plugins…": "Rechercher des extensions…",
       "All sources": "Toutes les sources",
       "Official": "Officiel",
@@ -25928,6 +25933,7 @@ var init_de = __esm({
       "Tool prefixes": "Tool-Präfixe",
       "Plugin registries": "Plugin-Register",
       "Community plugins": "Community-Plugins",
+      "Custom plugin": "Benutzerdefiniertes Plugin",
       "Search plugins…": "Plugins suchen…",
       "All sources": "Alle Quellen",
       "Official": "Offiziell",
@@ -45444,16 +45450,16 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-plg-all{display:inline-flex;align-items:center;min-height:28px;border:0;border-radius:6px;background:none;padding:0 6px;color:var(--bt-ink-3);font:inherit;font-size:12px;white-space:nowrap;cursor:pointer;transition:background-color .12s ease,color .12s ease}
 .bt-plg-all:hover{color:var(--bt-ink);background:var(--bt-hover)}
 .bt-plg-stage{position:relative;overflow:hidden;border-radius:12px;border:.5px solid var(--bt-glass-rim);background:var(--bt-card);box-shadow:var(--bt-card-shadow)}
-.bt-plg-stage-body{display:flex;align-items:center;gap:14px;padding:14px 16px}
+.bt-plg-stage-body{display:flex;align-items:center;gap:12px;padding:10px 12px}
 .bt-plg-stage-end{flex:none;display:inline-flex;align-items:center;gap:10px}
-.bt-plg-stage-main{flex:1;min-width:0;display:flex;align-items:flex-start;gap:12px;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
-.bt-plg-stage-main:focus-visible,.bt-plg-stage-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px;border-radius:10px}
-.bt-plg-stage .bt-plg-icon{margin-top:1px;border-radius:10px}
+.bt-plg-stage-main{flex:1;min-width:0;display:flex;align-items:center;gap:12px;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.bt-plg-stage-main:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px;border-radius:10px}
+.bt-plg-stage .bt-plg-icon{border-radius:10px}
 .bt-plg-stage .bt-plg-icon svg{width:22px;height:22px}
 .bt-plg-stage[data-tone=off] .bt-plg-icon :is(svg,.bt-plg-mono),.bt-plg-stage[data-tone=error] .bt-plg-icon :is(svg,.bt-plg-mono){filter:grayscale(1);opacity:.55}
-.bt-plg-stage-copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+.bt-plg-stage-copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
 .bt-plg-stage-head{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;min-width:0}
-.bt-plg-stage-name{font-size:14px;line-height:20px;font-weight:600;color:var(--bt-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bt-plg-stage-name{font-size:14px;line-height:20px;font-weight:400;color:var(--bt-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bt-plg-stage-status{flex:none;display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 8px;border-radius:999px;background:var(--bt-hover);font-size:11px;line-height:16px;font-weight:500;color:var(--bt-ink-2);white-space:nowrap}
 .bt-plg-stage[data-tone=ready] .bt-plg-stage-status{background:color-mix(in srgb,var(--bt-green) 12%,transparent);color:var(--bt-ink-2)}
 .bt-plg-stage[data-tone=warn] .bt-plg-stage-status{background:color-mix(in srgb,var(--bt-warn) 14%,transparent);color:var(--bt-warn)}
@@ -45462,27 +45468,22 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-plg-stage[data-tone=warn] .bt-plg-stage-dot{background:var(--bt-warn)}
 .bt-plg-stage[data-tone=error] .bt-plg-stage-dot{background:var(--bt-danger)}
 .bt-plg-stage[data-tone=off] .bt-plg-stage-dot{background:var(--bt-ink-3)}
-.bt-plg-stage-desc{font-size:12.5px;line-height:18px;color:var(--bt-ink-2);text-wrap:pretty;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.bt-plg-stage-traits{margin-top:1px;font-size:11.5px;line-height:16px;color:var(--bt-ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.bt-plg-stage-btn{flex:none;display:inline-flex;align-items:center;gap:3px;height:28px;padding:0 12px;border:1px solid var(--bt-line);border-radius:999px;background:var(--bt-card);color:var(--bt-ink-2);font:inherit;font-size:12.5px;white-space:nowrap;cursor:pointer;transition:background-color .12s ease,color .12s ease}
-.bt-plg-stage-btn:hover{background:var(--bt-hover);color:var(--bt-ink)}
-.bt-plg-stage-btn svg{width:12px;height:12px}
-.bt-plg-stage-alert{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px;border-top:.5px solid color-mix(in srgb,var(--bt-danger) 22%,var(--bt-line));background:color-mix(in srgb,var(--bt-danger) 6%,var(--bt-card))}
+.bt-plg-stage-traits{font-size:12px;line-height:16px;color:var(--bt-ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bt-plg-stage-alert{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border-radius:12px;margin-top:4px;border:.5px solid color-mix(in srgb,var(--bt-danger) 24%,transparent);background:color-mix(in srgb,var(--bt-danger) 6%,var(--bt-card))}
 .bt-plg-stage-alert-text{flex:1;min-width:0;font-size:12px;line-height:18px;color:var(--bt-danger);text-wrap:pretty;overflow-wrap:anywhere}
 .bt-plg-stage[data-fresh] .bt-plg-icon{animation:bt-plg-pop .5s cubic-bezier(.3,1.5,.5,1)}
 .bt-plg-stage[data-fresh]::after{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(105deg,transparent 28%,color-mix(in srgb,var(--bt-ink) 7%,transparent) 44%,color-mix(in srgb,var(--bt-ink) 2%,transparent) 50%,color-mix(in srgb,var(--bt-ink) 7%,transparent) 56%,transparent 72%);background-size:300% 100%;border-radius:inherit;animation:bt-plg-shine .9s cubic-bezier(.25,.8,.3,1) both}
 .bt-plg-list{display:flex;flex-direction:column;border:.5px solid var(--bt-glass-rim);border-radius:12px;background:var(--bt-card);box-shadow:var(--bt-card-shadow);overflow:clip}
 .bt-plg-list>.bt-plg-tile{margin:0;min-height:60px;padding:12px 16px;border-radius:0}
 .bt-plg-list>.bt-plg-tile+.bt-plg-tile{border-top:.5px solid var(--bt-line)}
-.bt-plg-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-items:stretch}
-.bt-plg-grid>.bt-plg-tile{margin:0;padding:12px 14px;border:.5px solid var(--bt-glass-rim);border-radius:12px;background:var(--bt-card);box-shadow:var(--bt-card-shadow)}
-.bt-plg-grid>.bt-plg-tile .bt-plg-sub{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;text-wrap:pretty}
+.bt-plg-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-items:start}
+.bt-plg-grid>.bt-plg-tile{margin:0;padding:10px 12px;border:.5px solid var(--bt-glass-rim);border-radius:12px;background:var(--bt-card);box-shadow:var(--bt-card-shadow)}
 .bt-plg-grid>.bt-plg-tile:hover{border-color:var(--bt-line-2);background:color-mix(in srgb,var(--bt-hover) 40%,var(--bt-card))}
 @container (max-width:520px){.bt-plg-grid{grid-template-columns:minmax(0,1fr)}.bt-plg-stage-body{flex-wrap:wrap;gap:12px}.bt-plg-stage-main{flex:1 1 220px}.bt-plg-stage-end{margin-left:auto}.bt-plg-stage-alert{flex-wrap:wrap}.bt-plg-search{max-width:none}.bt-plg-sources{margin-left:0}}
-.bt-plg-tile{position:relative;overflow:hidden;box-sizing:border-box;display:flex;align-items:center;gap:12px;min-height:60px;padding:12px 14px;border-radius:12px;transition:background-color .12s ease,border-color .12s ease}
+.bt-plg-tile{position:relative;overflow:hidden;box-sizing:border-box;display:flex;align-items:center;gap:10px;min-height:56px;padding:10px 12px;border-radius:12px;transition:background-color .12s ease,border-color .12s ease}
 .bt-plg-tile:hover{background:color-mix(in srgb,var(--bt-hover) 55%,transparent)}
 .bt-plg-main{flex:1;min-width:0;display:flex;align-items:center;gap:12px;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
-:is(.bt-plg-main,.bt-plg-cats button,.bt-plg-sources button,.bt-plg-search-clear,.bt-plg-summary,.bt-plg-btn,.bt-plg-engine-link,.bt-plg-all):focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
+:is(.bt-plg-main,.bt-plg-cats button,.bt-plg-sources button,.bt-plg-search-clear,.bt-plg-summary,.bt-plg-btn,.bt-plg-engine-link,.bt-plg-all,.bt-plg-adv-toggle):focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-plg-icon{--bt-mark-ink:var(--bt-ink);flex:none;width:36px;height:36px;display:inline-flex;align-items:center;justify-content:center;border-radius:10px;background:var(--bt-card);box-shadow:inset 0 0 0 .5px var(--bt-line-2)}
 .bt-plg-icon svg{width:22px;height:22px;transition:filter .6s ease,opacity .6s ease}
 .bt-plg-mono{width:22px;height:22px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;background:var(--bt-accent);color:var(--bt-accent-ink);font-size:12px;font-weight:600;line-height:1;filter:hue-rotate(calc(var(--bt-hue,0)*1deg));transition:filter .6s ease,opacity .6s ease}
@@ -45494,11 +45495,11 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 @keyframes bt-plg-shine{0%{background-position:100% 0}100%{background-position:0 0}}
 @keyframes bt-plg-done{0%{opacity:.4;transform:scale(.94)}100%{opacity:1;transform:none}}
 .bt-plg-text{min-width:0;display:flex;flex-direction:column;gap:1px}
-.bt-plg-name{display:flex;align-items:center;flex-wrap:wrap;gap:3px 6px;min-width:0;font-size:14px;line-height:20px;font-weight:500;color:var(--bt-ink)}
+.bt-plg-name{display:flex;align-items:center;flex-wrap:wrap;gap:3px 6px;min-width:0;font-size:14px;line-height:20px;font-weight:400;color:var(--bt-ink)}
 .bt-plg-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-plg-name .bt-tag{flex:none}
 .bt-plg-sub{font-size:12px;line-height:16px;color:var(--bt-ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.bt-plg-meta{font-size:11px;line-height:16px;color:var(--bt-ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:3px}
+.bt-plg-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:4px;padding-top:4px}
 .bt-plg-tile[data-error] .bt-plg-sub{color:var(--bt-danger)}
 .bt-plg-tile[data-warn] .bt-plg-sub{color:var(--bt-warn)}
 .bt-plg-btn{flex:none;display:inline-flex;align-items:center;justify-content:center;gap:4px;min-width:72px;height:28px;padding:0 14px;border:0;border-radius:999px;background:var(--bt-hover);color:var(--bt-ink);font:inherit;font-size:13px;white-space:nowrap;cursor:pointer;transition:background-color .12s ease,color .12s ease}
@@ -45524,7 +45525,7 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-plg-detail-name{font-size:15px;line-height:20px;font-weight:600;color:var(--bt-ink)}
 .bt-plg-detail-meta{font-size:12px;line-height:16px;color:var(--bt-ink-3)}
 .bt-plg-detail-err{font-size:12px;line-height:16px;color:var(--bt-danger);overflow-wrap:anywhere}
-.bt-plg-about{margin:0 4px;font-size:13px;line-height:20px;color:var(--bt-ink-2)}
+.bt-plg-about{margin:0;font-size:13px;line-height:20px;color:var(--bt-ink-2)}
 .bt-plg-code{font-family:var(--bt-mono);font-size:12px;line-height:16px;padding:2px 6px;border-radius:6px;background:var(--bt-tag-bg);color:var(--bt-ink);max-width:360px;overflow-wrap:anywhere}
 .bt-plg-link{color:var(--bt-accent);text-decoration:none;font-size:13px;font-weight:500;max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-plg-link:hover{text-decoration:underline}
@@ -45537,6 +45538,12 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-danger-btn:hover{background:color-mix(in srgb,var(--bt-danger) 16%,transparent)}
 .bt-plg-form>.bt-set-row>.bt-set-control{flex:0 1 72%;min-width:0;justify-content:flex-end}
 .bt-plg-form>.bt-set-row+.bt-set-row{border-top:.5px solid var(--bt-line)}
+.bt-plg-quick-install{display:flex;align-items:center;gap:8px;padding:12px 16px}
+.bt-plg-quick-install>.bt-input{flex:1 1 auto;min-width:0}
+.bt-plg-adv-row{display:flex;align-items:center;padding:0 10px 8px}
+.bt-plg-adv-toggle{display:inline-flex;align-items:center;gap:4px;height:28px;padding:0 6px;border:0;border-radius:6px;background:none;color:var(--bt-ink-3);font:inherit;font-size:12px;line-height:16px;cursor:pointer;transition:background-color .12s ease,color .12s ease}
+.bt-plg-adv-toggle:hover{color:var(--bt-ink);background:var(--bt-hover)}
+.bt-plg-adv-toggle svg{width:12px;height:12px}
 .bt-plg-field{width:min(360px,100%)}
 .bt-plg-source-form{display:flex;align-items:center;gap:8px;padding:12px 16px;flex-wrap:wrap}
 .bt-plg-source-form>.bt-input{flex:1 1 160px;min-width:140px}
@@ -96480,7 +96487,7 @@ function safeExternalUrl(raw) {
 function installCommandFor(plugin) {
   if (plugin.installRegistry) return null;
   const value = String(plugin.installSpec || plugin.packageName || "").trim();
-  if (!value) return null;
+  if (!value || value.startsWith("-")) return null;
   if (SAFE_CLI_SPEC_RE.test(value)) return `dsh plugin add ${value}`;
   if (SAFE_QUOTED_CLI_SPEC_RE.test(value)) {
     const subpath = value.slice(value.indexOf("&path:") + 6);
@@ -96585,6 +96592,7 @@ function BrowserStage({ plugin, slotStatus, slotError = null, isOff = false, onT
   const name = pluginText(plugin, "name") || plugin.name || plugin.id;
   const desc = pluginText(plugin, "description") || plugin.description || "";
   const meta = browserMetaFor(plugin);
+  const modeTrait = meta.traits[0] ? t(meta.traits[0]) : "";
   const statusTone = slotStatus === "error" || slotStatus === "unavailable" || plugin.error ? "error" : slotStatus === "restart-required" || plugin.status === "restart-required" ? "warn" : isOff ? "off" : "ready";
   const statusLabel = statusTone === "error" ? t("Unavailable") : statusTone === "warn" ? t("Restart required") : statusTone === "off" ? t("Off") : t("In use");
   return (0, import_react94.createElement)(
@@ -96602,9 +96610,10 @@ function BrowserStage({ plugin, slotStatus, slotError = null, isOff = false, onT
         {
           type: "button",
           className: "bt-plg-stage-main",
+          title: desc || void 0,
           onClick: () => onOpen(plugin.id)
         },
-        (0, import_react94.createElement)(PluginIcon, { plugin, size: 40 }),
+        (0, import_react94.createElement)(PluginIcon, { plugin, size: 36 }),
         (0, import_react94.createElement)(
           "div",
           { className: "bt-plg-stage-copy" },
@@ -96619,29 +96628,19 @@ function BrowserStage({ plugin, slotStatus, slotError = null, isOff = false, onT
               statusLabel
             )
           ),
-          desc ? (0, import_react94.createElement)("span", { className: "bt-plg-stage-desc" }, desc) : null,
-          meta.traits.length > 0 ? (0, import_react94.createElement)(
-            "span",
-            { className: "bt-plg-stage-traits" },
-            meta.traits.map((tr3) => t(tr3)).join(" · ")
-          ) : null
+          modeTrait ? (0, import_react94.createElement)("span", { className: "bt-plg-stage-traits" }, modeTrait) : null
         )
       ),
-      (0, import_react94.createElement)(
+      onToggle ? (0, import_react94.createElement)(
         "div",
         { className: "bt-plg-stage-end" },
-        onToggle ? (0, import_react94.createElement)(Switch, {
+        (0, import_react94.createElement)(Switch, {
           on: Boolean(plugin.desired ?? !isOff),
           label: name,
           disabled: toggleDisabled,
           onChange: (next) => onToggle(plugin.id, next)
-        }) : null,
-        (0, import_react94.createElement)("button", {
-          type: "button",
-          className: "bt-plg-stage-btn",
-          onClick: () => onOpen(plugin.id)
-        }, t("Details"), (0, import_react94.createElement)(ChevronRightIcon))
-      )
+        })
+      ) : null
     ),
     slotError ? (0, import_react94.createElement)(
       "div",
@@ -96768,20 +96767,16 @@ function PluginTile({ plugin, singleBrowser = false, showSourceMeta = false, man
   const desc = pluginText(plugin, "description") || plugin.description || "";
   const isActive = Boolean(plugin.slot ? plugin.active && plugin.desired !== false : plugin.installed && plugin.enabled);
   const externalBrowser = isExternalBrowserPlugin(plugin);
-  const isSidebarApp = !plugin.slot && Array.isArray(plugin.tags) && plugin.tags.includes("sidebar");
   const unsupportedPlatform = isUnsupportedPlatform(plugin);
   const unsupportedBlocked = unsupportedPlatform && !plugin.enabled && !plugin.active;
   const reservedCua = isReservedCuaPlugin(plugin);
   const showConsentNeeded = Boolean(plugin.consentRequired && !plugin.killed && plugin.status !== "unverifiable" && !unsupportedBlocked && !reservedCua);
   const fresh = useJustActivated(isActive);
   const unsupportedSuppressesConsentError = unsupportedBlocked && plugin.consentRequired && !plugin.killed && plugin.status !== "unverifiable";
-  const subtitle = unsupportedSuppressesConsentError ? t("Not supported on this platform.") : plugin.error ? pluginErrorText(plugin.error) : unsupportedPlatform ? t("Not supported on this platform.") : plugin.status === "restart-required" ? t("Restart required") : desc;
+  const sourceBadge = showSourceMeta && !plugin.installed && !plugin.slot && sourceKeyOf(plugin) && sourceKeyOf(plugin) !== "official" ? plugin.sourceName || plugin.sourceId : "";
+  const subtitle = unsupportedSuppressesConsentError ? t("Not supported on this platform.") : plugin.error ? pluginErrorText(plugin.error) : unsupportedPlatform ? t("Not supported on this platform.") : plugin.status === "restart-required" ? t("Restart required") : sourceBadge;
   const tone = plugin.status === "error" || plugin.status === "unavailable" && (plugin.installed || plugin.desired || plugin.error) || plugin.killed || plugin.status === "unverifiable" || unsupportedPlatform || plugin.error && !showConsentNeeded ? "error" : plugin.status === "restart-required" || showConsentNeeded ? "warn" : void 0;
   const blockedTag = plugin.killed || showConsentNeeded || plugin.status === "unverifiable" || unsupportedPlatform;
-  const metaParts = !plugin.installed && !plugin.slot && !blockedTag ? [
-    plugin.author || null,
-    showSourceMeta && sourceKeyOf(plugin) && sourceKeyOf(plugin) !== "official" ? plugin.sourceName || plugin.sourceId : null
-  ].filter(Boolean).join(" · ") : "";
   return (0, import_react94.createElement)(
     "div",
     {
@@ -96796,6 +96791,7 @@ function PluginTile({ plugin, singleBrowser = false, showSourceMeta = false, man
       {
         type: "button",
         className: "bt-plg-main",
+        title: desc || void 0,
         onClick: () => onOpen(plugin.id)
       },
       (0, import_react94.createElement)(PluginIcon, { plugin }),
@@ -96807,15 +96803,13 @@ function PluginTile({ plugin, singleBrowser = false, showSourceMeta = false, man
           { className: "bt-plg-name" },
           (0, import_react94.createElement)("span", { className: "bt-plg-label" }, name),
           externalBrowser && !blockedTag ? (0, import_react94.createElement)("span", { className: "bt-tag" }, t("External window")) : null,
-          isSidebarApp && !blockedTag && !plugin.custom ? (0, import_react94.createElement)("span", { className: "bt-tag" }, t("Sidebar")) : null,
           plugin.custom && !blockedTag ? (0, import_react94.createElement)("span", { className: "bt-tag" }, t("Added")) : null,
           plugin.killed ? (0, import_react94.createElement)("span", { className: "bt-tag", "data-tone": "error" }, t("Stopped")) : null,
           showConsentNeeded ? (0, import_react94.createElement)("span", { className: "bt-tag", "data-tone": "warn" }, t("Approval needed")) : null,
           plugin.status === "unverifiable" ? (0, import_react94.createElement)("span", { className: "bt-tag", "data-tone": "error" }, t("Unverifiable")) : null,
           !plugin.killed && !showConsentNeeded && plugin.status !== "unverifiable" && unsupportedPlatform ? (0, import_react94.createElement)("span", { className: "bt-tag", "data-tone": "error" }, t("Not supported")) : null
         ),
-        subtitle ? (0, import_react94.createElement)("span", { className: "bt-plg-sub" }, subtitle) : null,
-        metaParts ? (0, import_react94.createElement)("span", { className: "bt-plg-meta" }, metaParts) : null
+        subtitle ? (0, import_react94.createElement)("span", { className: "bt-plg-sub" }, subtitle) : null
       )
     ),
     (0, import_react94.createElement)(PluginAction, { plugin, singleBrowser, managerAvailable, busyId, readOnly, onActivateSlot, onInstall, onToggle, onCopy, onConsent })
@@ -96954,6 +96948,7 @@ function PluginDetailView({ plugin, bots, singleBrowser = false, managerAvailabl
 }
 function AddCustomSection({ view, busy, readOnly, onBack, onSaveCustom, onInstallDirect, onSaveSource, onRemoveSource, Section: Section2, Row: Row4 }) {
   const [kind, setKind] = (0, import_react94.useState)("dsh");
+  const [showAdvanced, setShowAdvanced] = (0, import_react94.useState)(false);
   const [name, setName] = (0, import_react94.useState)("");
   const [slot, setSlot] = (0, import_react94.useState)("");
   const [spec, setSpec] = (0, import_react94.useState)("");
@@ -97036,9 +97031,10 @@ function AddCustomSection({ view, busy, readOnly, onBack, onSaveCustom, onInstal
       setLocalError(hostText(error?.message ?? String(error)));
     }
   };
+  const customSources = view?.sources ?? [];
   return (0, import_react94.createElement)(
     Subview3,
-    { title: t("Add plugin"), onBack },
+    { title: t("Custom plugin"), onBack },
     localError ? (0, import_react94.createElement)(
       "div",
       { className: "bt-plg-banner", "data-tone": "error", role: "alert" },
@@ -97046,144 +97042,158 @@ function AddCustomSection({ view, busy, readOnly, onBack, onSaveCustom, onInstal
     ) : null,
     (0, import_react94.createElement)(
       Section2,
-      { title: t("Install or add a plugin") },
+      { title: t("Package or repository") },
       (0, import_react94.createElement)(
         "form",
         { className: "bt-plg-form", onSubmit: submitCustom },
-        (0, import_react94.createElement)(
-          Row4,
-          { label: t("Type") },
-          (0, import_react94.createElement)(
-            Segmented,
-            { label: t("Type"), value: kind },
-            CUSTOM_KINDS.map(([id, label]) => (0, import_react94.createElement)("button", {
-              key: id,
-              type: "button",
-              "aria-pressed": kind === id,
-              disabled,
-              onClick: () => setKind(id)
-            }, t(label)))
-          )
-        ),
-        (0, import_react94.createElement)(
-          Row4,
-          { label: t("Slot") },
-          (0, import_react94.createElement)(
-            Segmented,
-            { label: t("Slot"), value: slot },
-            SLOT_CHOICES.map(([id, label]) => (0, import_react94.createElement)("button", {
-              key: id || "general",
-              type: "button",
-              "aria-pressed": slot === id,
-              disabled,
-              onClick: () => setSlot(id)
-            }, t(label)))
-          )
-        ),
-        (0, import_react94.createElement)(
-          Row4,
-          { label: t("Name") },
-          (0, import_react94.createElement)("input", {
-            className: "bt-input bt-plg-field",
-            type: "text",
-            "aria-label": t("Name"),
-            disabled,
-            value: name,
-            placeholder: kind === "dsh" ? t("Optional display name") : t("Plugin name"),
-            onChange: (e) => setName(e.target.value)
-          })
-        ),
         kind === "dsh" ? (0, import_react94.createElement)(
-          Row4,
-          { label: t("Package or repository") },
+          "div",
+          { className: "bt-plg-quick-install" },
           (0, import_react94.createElement)("input", {
-            className: "bt-input bt-plg-field",
+            className: "bt-input",
             type: "text",
             "aria-label": t("Package or repository"),
             disabled,
             value: spec,
-            placeholder: "my-dsh-plugin / github:owner/repo / /path/to/plugin",
+            placeholder: "npm-package / github:owner/repo",
             onChange: (e) => setSpec(e.target.value)
-          })
-        ) : [
-          (0, import_react94.createElement)(
-            Row4,
-            { key: "transport", label: t("Transport") },
-            (0, import_react94.createElement)(
-              Segmented,
-              { label: t("Transport"), value: transport },
-              MCP_TRANSPORTS.map(([id, label]) => (0, import_react94.createElement)("button", {
-                key: id,
-                type: "button",
-                "aria-pressed": transport === id,
-                disabled,
-                onClick: () => setTransport(id)
-              }, t(label)))
-            )
-          ),
-          ...transport === "stdio" ? [
-            (0, import_react94.createElement)(
-              Row4,
-              { key: "cmd", label: t("Command") },
-              (0, import_react94.createElement)("input", { className: "bt-input bt-plg-field", type: "text", "aria-label": t("Command"), disabled, value: command, placeholder: "npx", onChange: (e) => setCommand(e.target.value) })
-            ),
-            (0, import_react94.createElement)(
-              Row4,
-              { key: "args", label: t("Arguments") },
-              (0, import_react94.createElement)("input", { className: "bt-input bt-plg-field", type: "text", "aria-label": t("Arguments"), disabled, value: args, placeholder: "-y @org/mcp-server", onChange: (e) => setArgs(e.target.value) })
-            ),
-            (0, import_react94.createElement)(
-              Row4,
-              { key: "env", label: t("Environment") },
-              (0, import_react94.createElement)("textarea", { className: "bt-input bt-input-area bt-plg-field", rows: 2, "aria-label": t("Environment"), disabled, value: envText, placeholder: "API_TOKEN=$DSH_SECRET_MY_TOKEN", onChange: (e) => setEnvText(e.target.value) })
-            )
-          ] : [
-            (0, import_react94.createElement)(
-              Row4,
-              { key: "url", label: t("Server URL") },
-              (0, import_react94.createElement)("input", { className: "bt-input bt-plg-field", type: "url", "aria-label": t("Server URL"), disabled, value: url, placeholder: "https://example.com/mcp", onChange: (e) => setUrl(e.target.value) })
-            ),
-            (0, import_react94.createElement)(
-              Row4,
-              { key: "headers", label: t("Headers") },
-              (0, import_react94.createElement)("textarea", { className: "bt-input bt-input-area bt-plg-field", rows: 2, "aria-label": t("Headers"), disabled, value: headersText, placeholder: "Authorization=Bearer $DSH_SECRET_TOKEN", onChange: (e) => setHeadersText(e.target.value) })
-            )
-          ]
-        ],
-        (0, import_react94.createElement)(
-          Row4,
-          { label: t("Tool prefixes") },
-          (0, import_react94.createElement)("input", {
-            className: "bt-input bt-plg-field",
-            type: "text",
-            "aria-label": t("Tool prefixes"),
-            disabled,
-            value: prefixes,
-            placeholder: "my_tool_, browser_",
-            onChange: (e) => setPrefixes(e.target.value)
-          })
-        ),
-        (0, import_react94.createElement)(
-          "div",
-          { className: "bt-browser-form-foot" },
+          }),
           (0, import_react94.createElement)(
             "button",
             { type: "submit", className: "bt-send bt-soft-sm bt-with-icon", disabled },
             (0, import_react94.createElement)(PlusIcon),
-            kind === "dsh" && view?.managerAvailable ? t("Install") : t("Add")
+            view?.managerAvailable ? t("Install") : t("Add")
           )
-        )
+        ) : null,
+        (0, import_react94.createElement)(
+          "div",
+          { className: "bt-plg-adv-row" },
+          (0, import_react94.createElement)("button", {
+            type: "button",
+            className: "bt-plg-adv-toggle",
+            "aria-expanded": showAdvanced,
+            onClick: () => setShowAdvanced((open) => !open)
+          }, showAdvanced ? (0, import_react94.createElement)(ChevronDownIcon) : (0, import_react94.createElement)(ChevronRightIcon), t("Advanced"))
+        ),
+        showAdvanced ? [
+          (0, import_react94.createElement)(
+            Row4,
+            { key: "kind", label: t("Type") },
+            (0, import_react94.createElement)(
+              Segmented,
+              { label: t("Type"), value: kind },
+              CUSTOM_KINDS.map(([id, label]) => (0, import_react94.createElement)("button", {
+                key: id,
+                type: "button",
+                "aria-pressed": kind === id,
+                disabled,
+                onClick: () => setKind(id)
+              }, t(label)))
+            )
+          ),
+          (0, import_react94.createElement)(
+            Row4,
+            { key: "name", label: t("Name") },
+            (0, import_react94.createElement)("input", {
+              className: "bt-input bt-plg-field",
+              type: "text",
+              "aria-label": t("Name"),
+              disabled,
+              value: name,
+              placeholder: kind === "dsh" ? t("Optional display name") : t("Plugin name"),
+              onChange: (e) => setName(e.target.value)
+            })
+          ),
+          ...kind === "mcp" ? [
+            (0, import_react94.createElement)(
+              Row4,
+              { key: "transport", label: t("Transport") },
+              (0, import_react94.createElement)(
+                Segmented,
+                { label: t("Transport"), value: transport },
+                MCP_TRANSPORTS.map(([id, label]) => (0, import_react94.createElement)("button", {
+                  key: id,
+                  type: "button",
+                  "aria-pressed": transport === id,
+                  disabled,
+                  onClick: () => setTransport(id)
+                }, t(label)))
+              )
+            ),
+            ...transport === "stdio" ? [
+              (0, import_react94.createElement)(
+                Row4,
+                { key: "cmd", label: t("Command") },
+                (0, import_react94.createElement)("input", { className: "bt-input bt-plg-field", type: "text", "aria-label": t("Command"), disabled, value: command, placeholder: "npx", onChange: (e) => setCommand(e.target.value) })
+              ),
+              (0, import_react94.createElement)(
+                Row4,
+                { key: "args", label: t("Arguments") },
+                (0, import_react94.createElement)("input", { className: "bt-input bt-plg-field", type: "text", "aria-label": t("Arguments"), disabled, value: args, placeholder: "-y @org/mcp-server", onChange: (e) => setArgs(e.target.value) })
+              ),
+              (0, import_react94.createElement)(
+                Row4,
+                { key: "env", label: t("Environment") },
+                (0, import_react94.createElement)("textarea", { className: "bt-input bt-input-area bt-plg-field", rows: 2, "aria-label": t("Environment"), disabled, value: envText, placeholder: "API_TOKEN=$DSH_SECRET_MY_TOKEN", onChange: (e) => setEnvText(e.target.value) })
+              )
+            ] : [
+              (0, import_react94.createElement)(
+                Row4,
+                { key: "url", label: t("Server URL") },
+                (0, import_react94.createElement)("input", { className: "bt-input bt-plg-field", type: "url", "aria-label": t("Server URL"), disabled, value: url, placeholder: "https://example.com/mcp", onChange: (e) => setUrl(e.target.value) })
+              ),
+              (0, import_react94.createElement)(
+                Row4,
+                { key: "headers", label: t("Headers") },
+                (0, import_react94.createElement)("textarea", { className: "bt-input bt-input-area bt-plg-field", rows: 2, "aria-label": t("Headers"), disabled, value: headersText, placeholder: "Authorization=Bearer $DSH_SECRET_TOKEN", onChange: (e) => setHeadersText(e.target.value) })
+              )
+            ]
+          ] : [],
+          (0, import_react94.createElement)(
+            Row4,
+            { key: "slot", label: t("Slot") },
+            (0, import_react94.createElement)(
+              Segmented,
+              { label: t("Slot"), value: slot },
+              SLOT_CHOICES.map(([id, label]) => (0, import_react94.createElement)("button", {
+                key: id || "general",
+                type: "button",
+                "aria-pressed": slot === id,
+                disabled,
+                onClick: () => setSlot(id)
+              }, t(label)))
+            )
+          ),
+          (0, import_react94.createElement)(
+            Row4,
+            { key: "prefixes", label: t("Tool prefixes") },
+            (0, import_react94.createElement)("input", {
+              className: "bt-input bt-plg-field",
+              type: "text",
+              "aria-label": t("Tool prefixes"),
+              disabled,
+              value: prefixes,
+              placeholder: "my_tool_, browser_",
+              onChange: (e) => setPrefixes(e.target.value)
+            })
+          ),
+          kind === "mcp" ? (0, import_react94.createElement)(
+            "div",
+            { key: "foot", className: "bt-browser-form-foot" },
+            (0, import_react94.createElement)(
+              "button",
+              { type: "submit", className: "bt-send bt-soft-sm bt-with-icon", disabled },
+              (0, import_react94.createElement)(PlusIcon),
+              t("Add")
+            )
+          ) : null
+        ] : null
       )
     ),
     (0, import_react94.createElement)(
       Section2,
       { title: t("Plugin registries") },
-      (0, import_react94.createElement)(
-        Row4,
-        { label: t("Official registry"), hint: view?.officialRegistryUrl ?? "" },
-        (0, import_react94.createElement)("span", { className: "bt-chip" }, t("Built-in"))
-      ),
-      ...(view?.sources ?? []).map((src) => (0, import_react94.createElement)(
+      ...customSources.map((src) => (0, import_react94.createElement)(
         Row4,
         { key: src.id, label: src.name, hint: src.url },
         (0, import_react94.createElement)("button", {
@@ -97641,8 +97651,10 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
     }) : null);
   }
   const showCategories = availableCategories.length > 2 || category !== "all";
-  const showSearchBar = plugins.filter((p) => p.id !== "builtin:readonly").length > 3 || normalizedQuery.length > 0 || availableSources.length > 0;
+  const visibleCatalogCount = plugins.filter((p) => p.id !== "builtin:readonly").length;
   const multiSourceActive = availableSources.length > 0;
+  const showInlineSearch = visibleCatalogCount > 12 || normalizedQuery.length > 0;
+  const showToolbar = showInlineSearch || multiSourceActive;
   const visibleCommunity = communityDiscover.slice(0, discoverLimit);
   const remainingCommunity = Math.max(0, communityDiscover.length - visibleCommunity.length);
   return (0, import_react94.createElement)(
@@ -97669,11 +97681,6 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
       (0, import_react94.createElement)(
         "div",
         { className: "bt-plg-bar-end" },
-        openEnginePlugins ? (0, import_react94.createElement)("button", {
-          type: "button",
-          className: "bt-plg-engine-link",
-          onClick: openEnginePlugins
-        }, t("Engine plugins"), (0, import_react94.createElement)(ChevronRightIcon)) : null,
         (0, import_react94.createElement)(InstalledSummary, {
           plugins: activeInstalledIcons,
           count: installedAll.length,
@@ -97681,24 +97688,18 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
         }),
         (0, import_react94.createElement)("button", {
           type: "button",
-          className: "bt-icon-btn bt-plg-refresh",
-          "aria-label": t("Refresh"),
-          title: t("Refresh"),
-          "data-spinning": refreshing ? "" : void 0,
-          disabled: refreshing || loading || busyId !== null,
-          onClick: () => void load(true)
-        }, (0, import_react94.createElement)(RefreshGlyph, { spinning: refreshing })),
-        (0, import_react94.createElement)("button", {
-          type: "button",
           className: "bt-soft bt-soft-sm bt-with-icon",
-          onClick: () => setSubview("add")
-        }, (0, import_react94.createElement)(PlusIcon), t("Add plugin"))
+          disabled: readOnly,
+          onClick: () => {
+            if (!readOnly) setSubview("add");
+          }
+        }, (0, import_react94.createElement)(PlusIcon), t("Custom"))
       )
     ),
-    showSearchBar ? (0, import_react94.createElement)(
+    showToolbar ? (0, import_react94.createElement)(
       "div",
       { className: "bt-plg-toolbar" },
-      (0, import_react94.createElement)(
+      showInlineSearch ? (0, import_react94.createElement)(
         "div",
         { className: "bt-plg-search" },
         (0, import_react94.createElement)("span", { className: "bt-plg-search-icon", "aria-hidden": true }, (0, import_react94.createElement)(SearchIcon)),
@@ -97722,7 +97723,7 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
             setDiscoverLimit(DISCOVER_PAGE_SIZE);
           }
         }, "×") : null
-      ),
+      ) : null,
       multiSourceActive ? (0, import_react94.createElement)(
         "div",
         { className: "bt-plg-sources", role: "group", "aria-label": t("Plugin registries") },
@@ -97809,12 +97810,11 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
         (0, import_react94.createElement)(
           "div",
           { className: "bt-plg-sec-head" },
-          (0, import_react94.createElement)("h3", null, t("Recommended")),
-          recommendedDiscover.length > 1 ? (0, import_react94.createElement)("span", { className: "bt-plg-sec-meta" }, String(recommendedDiscover.length)) : null
+          (0, import_react94.createElement)("h3", null, t("Recommended"))
         ),
         (0, import_react94.createElement)(
           "div",
-          { className: recommendedDiscover.length > 1 ? "bt-plg-grid" : "bt-plg-list" },
+          { className: "bt-plg-grid" },
           recommendedDiscover.map((plugin) => (0, import_react94.createElement)(PluginTile, {
             key: plugin.id,
             plugin,
@@ -97836,12 +97836,11 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
         (0, import_react94.createElement)(
           "div",
           { className: "bt-plg-sec-head" },
-          (0, import_react94.createElement)("h3", null, t("Community plugins")),
-          communityDiscover.length > 1 ? (0, import_react94.createElement)("span", { className: "bt-plg-sec-meta" }, String(communityDiscover.length)) : null
+          (0, import_react94.createElement)("h3", null, t("Community plugins"))
         ),
         (0, import_react94.createElement)(
           "div",
-          { className: visibleCommunity.length > 1 ? "bt-plg-grid" : "bt-plg-list" },
+          { className: "bt-plg-grid" },
           visibleCommunity.map((plugin) => (0, import_react94.createElement)(PluginTile, {
             key: plugin.id,
             plugin,
@@ -97869,6 +97868,24 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
       ) : null,
       !showBrowserSection && generalInstalled.length === 0 && recommendedDiscover.length === 0 && visibleCommunity.length === 0 ? (0, import_react94.createElement)("p", { key: "empty", className: "bt-plg-empty" }, t("No matching plugins")) : null
     ],
+    openEnginePlugins || actions.pluginsList ? (0, import_react94.createElement)(
+      "div",
+      { className: "bt-plg-foot" },
+      openEnginePlugins ? (0, import_react94.createElement)("button", {
+        type: "button",
+        className: "bt-plg-engine-link",
+        onClick: openEnginePlugins
+      }, t("Engine plugins"), (0, import_react94.createElement)(ChevronRightIcon)) : null,
+      (0, import_react94.createElement)("button", {
+        type: "button",
+        className: "bt-icon-btn bt-plg-refresh",
+        "aria-label": t("Refresh"),
+        title: t("Refresh"),
+        "data-spinning": refreshing ? "" : void 0,
+        disabled: refreshing || loading || busyId !== null,
+        onClick: () => void load(true)
+      }, (0, import_react94.createElement)(RefreshGlyph, { spinning: refreshing }))
+    ) : null,
     engineDiagnostics
   );
 }
@@ -107443,6 +107460,12 @@ var SETTINGS_LOOK_CSS = `
 .bt-intent :is(.bt-app,.bt-plg-tile){border-color:transparent;background:none;box-shadow:none}
 .bt-intent :is(.bt-app,.bt-plg-tile):hover{background:var(--bt-hover)}
 .bt-intent :is(.bt-app-grid,.bt-plg-grid){gap:2px 20px;margin-inline:-12px}
+.bt-intent .bt-plg-stage{margin-inline:-12px;border:0;background:none;box-shadow:none;overflow:visible}
+.bt-intent .bt-plg-stage-body{padding:10px 12px;border-radius:12px;transition:background-color .12s ease}
+.bt-intent .bt-plg-stage-body:hover{background:var(--bt-hover)}
+.bt-intent .bt-plg-list{margin-inline:-12px;border:0;border-radius:0;background:none;box-shadow:none;overflow:visible}
+.bt-intent .bt-plg-list>.bt-plg-tile{padding:10px 12px;border-radius:12px}
+.bt-intent .bt-plg-list>.bt-plg-tile+.bt-plg-tile{border-top:0}
 `;
 
 // src/client/settings.js
@@ -109387,7 +109410,18 @@ function entityEntries({ roster, dsh, device, pageAvailable = () => true }) {
   return [
     ...mail,
     ...apps.map((app) => entry("app", app.id, app.name, "Connectors", "connectors", { only: app.id, words: app.id })),
-    ...shownPlugins(device?.plugins, { ownWindow: dsh?.ownWindow }).filter((plugin) => plugin.id !== "builtin:readonly").map((plugin) => entry("plugin", plugin.id, pluginText(plugin, "name") || plugin.id, "Plugins", "plugins", { only: plugin.id, words: `${plugin.name ?? ""} ${plugin.packageName ?? ""}` })),
+    ...shownPlugins(device?.plugins, { ownWindow: dsh?.ownWindow }).filter((plugin) => plugin.id !== "builtin:readonly").map((plugin) => entry("plugin", plugin.id, pluginText(plugin, "name") || plugin.id, "Plugins", "plugins", {
+      only: plugin.id,
+      words: [
+        plugin.name,
+        plugin.packageName,
+        plugin.description,
+        pluginText(plugin, "description"),
+        plugin.author,
+        plugin.sourceName,
+        ...Array.isArray(plugin.tags) ? plugin.tags : []
+      ].filter(Boolean).join(" ")
+    })),
     ...(roster.im?.platforms ?? []).flatMap((id) => {
       const platform = IM_PLATFORMS.find((one) => one.id === id);
       return platform ? [entry("im", id, t(platform.name), "IM", "im", { only: id, words: `${platform.name} ${id}` })] : [];

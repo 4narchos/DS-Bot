@@ -4526,7 +4526,7 @@ test('catalog enforces official-only featured/verified trust boundary, case-inse
         name: 'proto-category-plugin',
         title: 'Proto Category Plugin',
         metadata: { category: '__proto__' },
-        versions: [{ version: '1.0.0', source: { type: 'npm' } }],
+        versions: [{ version: '1.0.0', source: { type: 'git', url: 'https://github.com/acme/proto-plugin.git/', commit: 'b'.repeat(40) } }],
       },
     ],
   }, { sourceId: 'src-market', sourceName: 'Market', sourceUrl: 'https://market.example.org/index.json' })
@@ -4534,6 +4534,7 @@ test('catalog enforces official-only featured/verified trust boundary, case-inse
   assert.equal(mixedCaseFormat1.plugins[0].featured, false)
   assert.equal(mixedCaseFormat1.plugins[0].category, 'other', 'prototype key constructor must not leak from FORMAT1_CATEGORY_MAP')
   assert.equal(mixedCaseFormat1.plugins[1].category, 'other', 'prototype key __proto__ must not leak from FORMAT1_CATEGORY_MAP')
+  assert.equal(mixedCaseFormat1.plugins[1].install.spec, `github:acme/proto-plugin#${'b'.repeat(40)}`, 'trailing slash after .git must be stripped cleanly')
 
   // 3. Offline BUNDLED_PLUGIN_CATALOG cleanly separates official featured plugins from the 5 community links.
   const featuredIds = BUNDLED_PLUGIN_CATALOG.filter(p => p.featured === true).map(p => p.id).sort()
