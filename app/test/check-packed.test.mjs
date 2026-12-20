@@ -1360,3 +1360,132 @@ test('stopChildren and drainDetachedGroups clean up surviving POSIX process grou
   const rmWorkIdx = source.lastIndexOf('rmSync(work,')
   assert.ok(drainCallIdx > 0 && rmWorkIdx > drainCallIdx)
 })
+
+test('installSignalCleanup stops detached groups, drains, cleans up, ignores duplicate signals, and removes listeners', async () => {
+  const signalSource = source.slice(
+    source.indexOf('const SIGNAL_EXIT_CODES ='),
+    source.indexOf('\n// An app that hangs'),
+  )
+  const { installSignalCleanup } = runInNewContext(
+    `${signalSource}\n({ installSignalCleanup })`,
+    {
+      process: { platform: 'linux', exit() {} },
+      stopChildren() {},
+      drainDetachedGroups: async () => {},
+      rmSync() {},
+      work: '/tmp/unused',
+      console: { error() {} },
+    },
+  )
+
+  const makeTarget = (platform = 'linux') => {
+    const handlers = new Map()
+    return {
+      platform,
+      handlers,
+      on(event, fn) {
+        const list = handlers.get(event) ?? []
+        list.push(fn)
+        handlers.set(event, list)
+      },
+      off(event, fn) {
+        const list = handlers.get(event) ?? []
+        const next = list.filter(item => item !== fn)
+        if (next.length > 0) handlers.set(event, next)
+        else handlers.delete(event)
+      },
+      emit(event) {
+        for (const fn of (handlers.get(event) ?? []).slice()) fn()
+      },
+    }
+  }
+
+  // 1. SIGINT runs stop synchronously, waits for drain, cleans up work dir, removes listeners, exits 130, and ignores duplicate SIGTERM.
+  const target1 = makeTarget('darwin')
+  const order = []
+  let exitCode = null
+  let resolveDrain
+  let finishPromise
+  const drainFinished = new Promise((done) => { finishPromise = done })
+  installSignalCleanup({
+    target: target1,
+    stop: () => { order.push('stop') },
+    drain: () => new Promise((done) => {
+      order.push('drain:start')
+      resolveDrain = () => { order.push('drain:end'); done() }
+    }),
+    cleanupWork: () => { order.push('cleanupWork') },
+    exit: (code) => { order.push(`exit:${String(code)}`); exitCode = code; finishPromise() },
+    log: () => {},
+  })
+  assert.deepEqual([...target1.handlers.keys()].sort(), ['SIGHUP', 'SIGINT', 'SIGTERM'])
+  target1.emit('SIGINT')
+  assert.deepEqual(order, ['stop'], 'stop() must run synchronously inside the signal handler')
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.deepEqual(order, ['stop', 'drain:start'])
+  // Duplicate signal while drain is in flight must be ignored (re-entrancy guard).
+  target1.emit('SIGTERM')
+  assert.equal(target1.handlers.size, 3, 'listeners remain installed until cleanup completes so duplicate signals cannot abort drain')
+  resolveDrain()
+  await drainFinished
+  assert.deepEqual(order, ['stop', 'drain:start', 'drain:end', 'cleanupWork', 'exit:130'])
+  assert.equal(exitCode, 130)
+  assert.equal(target1.handlers.size, 0, 'all signal listeners must be removed before exit')
+
+  // 2. SIGTERM exits 143 and SIGHUP exits 129 even if stop/drain/cleanupWork throw.
+  for (const [sig, expected] of [['SIGTERM', 143], ['SIGHUP', 129]]) {
+    const target = makeTarget('linux')
+    const seen = []
+    let doneExit
+    const exited = new Promise((done) => { doneExit = done })
+    installSignalCleanup({
+      target,
+      stop: () => { throw new Error('stop boom') },
+      drain: async () => { throw new Error('drain boom') },
+      cleanupWork: () => { throw new Error('rm boom') },
+      exit: (code) => { seen.push(code); doneExit() },
+      log: () => {},
+    })
+    target.emit(sig)
+    await exited
+    assert.deepEqual(seen, [expected])
+    assert.equal(target.handlers.size, 0)
+  }
+
+  // 3. Normal exit calls remove() to clear all listeners without invoking stop/drain/exit.
+  const targetNormal = makeTarget('linux')
+  let touched = false
+  const remove = installSignalCleanup({
+    target: targetNormal,
+    stop: () => { touched = true },
+    drain: async () => { touched = true },
+    cleanupWork: () => { touched = true },
+    exit: () => { touched = true },
+    log: () => {},
+  })
+  assert.equal(targetNormal.handlers.size, 3)
+  remove()
+  assert.equal(targetNormal.handlers.size, 0)
+  assert.equal(touched, false)
+
+  // 4. Windows skips SIGHUP while keeping SIGINT and SIGTERM.
+  const targetWin = makeTarget('win32')
+  installSignalCleanup({
+    target: targetWin,
+    stop() {},
+    drain: async () => {},
+    cleanupWork() {},
+    exit() {},
+    log() {},
+  })
+  assert.deepEqual([...targetWin.handlers.keys()].sort(), ['SIGINT', 'SIGTERM'])
+
+  // Source contract: signal cleanup is installed before the first spawn and removed before normal process.exit.
+  const installIdx = source.indexOf('const removeSignalCleanup = installSignalCleanup()')
+  const firstSpawnIdx = source.indexOf('spawn(packedApp,')
+  const removeIdx = source.lastIndexOf('removeSignalCleanup()')
+  const finalExitIdx = source.lastIndexOf('process.exit(failed ? 1 : 0)')
+  assert.ok(installIdx > 0 && firstSpawnIdx > installIdx)
+  assert.ok(removeIdx > firstSpawnIdx && finalExitIdx > removeIdx)
+})

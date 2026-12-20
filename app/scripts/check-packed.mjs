@@ -180,9 +180,60 @@ async function drainProcessGroup(pid, graceMs = 2000, pollMs = 100) {
 
 async function drainDetachedGroups(graceMs = 2000, pollMs = 100) {
   if (process.platform === 'win32') return
-  for (const child of detachedChildren) {
-    await drainProcessGroup(child?.pid, graceMs, pollMs)
+  await Promise.all([...detachedChildren].map(child => drainProcessGroup(child?.pid, graceMs, pollMs)))
+}
+
+const SIGNAL_EXIT_CODES = {
+  SIGHUP: 129,
+  SIGINT: 130,
+  SIGTERM: 143,
+}
+
+function installSignalCleanup({
+  target = process,
+  signals = Object.keys(SIGNAL_EXIT_CODES),
+  stop = stopChildren,
+  drain = drainDetachedGroups,
+  cleanupWork = () => {
+    try { rmSync(work, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }) } catch {}
+  },
+  exit = code => process.exit(code),
+  log = message => console.error(message),
+} = {}) {
+  let handling = false
+  const handlers = new Map()
+  const remove = () => {
+    for (const [signal, handler] of handlers) {
+      if (typeof target.off === 'function') target.off(signal, handler)
+      else target.removeListener?.(signal, handler)
+    }
+    handlers.clear()
   }
+  const onSignal = (signal) => {
+    if (handling) return
+    handling = true
+    const exitCode = SIGNAL_EXIT_CODES[signal] ?? 1
+    log(`check-packed: caught ${signal}, cleaning up child processes`)
+    try {
+      stop()
+    } catch {}
+    const finish = () => {
+      try { cleanupWork() } catch {}
+      remove()
+      exit(exitCode)
+    }
+    Promise.resolve()
+      .then(() => drain())
+      .catch(() => {})
+      .finally(finish)
+  }
+  for (const signal of signals) {
+    if (target.platform === 'win32' && signal === 'SIGHUP') continue
+    const handler = () => onSignal(signal)
+    handlers.set(signal, handler)
+    target.on(signal, handler)
+  }
+  return remove
 }
 
 // An app that hangs, for example behind its error box, must not hold up CI.
@@ -1084,6 +1135,7 @@ async function checkComputerHelper(evaluate, until) {
   await evaluate(call('computer-set-enabled', { enabled: false }))
 }
 
+const removeSignalCleanup = installSignalCleanup()
 let failed = false
 let problems = []
 try {
@@ -1291,4 +1343,5 @@ stopChildren()
 await sleep(500)
 await drainDetachedGroups()
 rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 })
+removeSignalCleanup()
 process.exit(failed ? 1 : 0)
