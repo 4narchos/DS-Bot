@@ -13,7 +13,7 @@ import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, MAX_USAGE_MODEL_COLORS,
 import { presentedFileName } from '../shared/group-replies.js'
 import { COMPUTER_APPEARANCE_FIELDS } from '../shared/appearance.js'
 import { listClassicSubagents, readClassicTrace } from './classic-session.js'
-import { errorCode } from './errors.js'
+import { SESSION_OBSERVATION_ABORT_MESSAGE, errorCode, isSessionObservationAbort } from './errors.js'
 import { windowError } from './session-follow.js'
 import { createStagedUploads } from './staged-uploads.js'
 import { createChannelRegistry } from './channel-registry.js'
@@ -22,6 +22,7 @@ import { diagnosticsRoutes } from './diagnostics.js'
 import { phoneRoutes } from './phone.js'
 import { providerRoutes } from './providers.js'
 import { telemetryRoutes } from './telemetry.js'
+import { mcpCallsRoutes } from './mcp-calls.js'
 import { sideAppRoutes } from './side-app.js'
 import { localAgentAccountRoutes } from './local-agents/index.js'
 import { xaiPlanRoutes } from './xai-plan.js'
@@ -789,6 +790,7 @@ export function install(rt) {
   }
   registerChannelRoutes('diagnostics', diagnosticsRoutes(rt))
   registerChannelRoutes('telemetry', telemetryRoutes(rt))
+  registerChannelRoutes('mcp-calls', mcpCallsRoutes(rt))
   registerChannelRoutes('sidebar', {
     'pin-order': {
       handler: async ({ body }) => {
@@ -2251,15 +2253,24 @@ export function install(rt) {
         return fail(REMOTE_CORRUPT_SESSION_MESSAGE, 'bot/session-corrupt', {})
       }
       const code = errorCode(error)
-      const message = error?.message ?? String(error)
+      const observationAborted = isSessionObservationAbort(error)
+      const rawMessage = error?.message ?? String(error)
+      const message = observationAborted ? SESSION_OBSERVATION_ABORT_MESSAGE : rawMessage
       const details = error?.details && typeof error.details === 'object' ? error.details : {}
       if (code === 'bot/internal') {
         rt.noteFailure?.({
           source: 'api',
-          text: `${endpoint}: ${message}`,
+          text: `${endpoint}: ${rawMessage}`,
           errorName: typeof error?.name === 'string' && error.name !== '' ? error.name : undefined,
           code: error?.code ?? error?.name,
           stack: error?.stack,
+        })
+      } else if (observationAborted) {
+        rt.noteFailure?.({
+          level: 'warn',
+          source: 'api',
+          text: `${endpoint}: ${rawMessage}`,
+          code: 'SESSION_QUERY_ABORTED',
         })
       }
       return fail(message, code, details)
@@ -3130,7 +3141,7 @@ export function install(rt) {
     const issuePrompt = async () => {
     // resumeBot may have delivered this prompt while capabilities were loading.
     if (canReissueBurned) {
-      const admittedAgain = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
+      const admittedAgain = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied, freshAttempt })
       if (admittedAgain?.admitted === true) {
         await reconcileCommittedRoomRetry(admittedAgain.sessionId ?? sessionId)
         return {
@@ -3143,7 +3154,7 @@ export function install(rt) {
       }
     }
     const burnedBefore = canReissueBurned
-      ? await rt.inspectBurnedPrompt?.(sessionId, requestId, { checkCold: true })
+      ? await rt.inspectBurnedPrompt?.(sessionId, requestId, { checkCold: true, freshAttempt, ref })
       : undefined
     const promptRequestId = burnedBefore?.burned === true ? randomUUID() : requestId
     // Never inject user `mode: 'steer'` into a running hidden peer delegation turn:
@@ -3176,6 +3187,14 @@ export function install(rt) {
           // redundant cold disk pre-read here so large historical rooms never double-read on send.
           await reconcileCommittedRoomRetry(sessionId, { skipColdRecovery: true })
           await rt.drainPendingNotes?.(sessionId)
+          if (callerSupplied && !requestId.startsWith('im:') && !requestId.startsWith('api:')) {
+            rt.recordSendAttempt?.({
+              ref,
+              sessionId,
+              requestId,
+              ...(promptRequestId !== requestId ? { promptRequestId } : {}),
+            })
+          }
           beforePrompt?.()
           const timeZone = validPromptTimeZone(providedTimeZone)
           await ctx.sessionController.prompt({
@@ -3357,10 +3376,27 @@ export function install(rt) {
         .trim()
         .toLowerCase()
       const rawSessionId = String(request.headers.get('x-session-id') ?? '').trim()
+      const rawIdempotencyKey = String(request.headers.get('x-upload-idempotency-key') ?? '').trim()
+      const idempotencyKey = /^[\w-]{1,128}$/.test(rawIdempotencyKey) ? rawIdempotencyKey : ''
+      const findIdempotentStaged = (map, expectedSessionId) => {
+        if (idempotencyKey === '') return undefined
+        sweepStaged(Date.now())
+        for (const [existingId, entry] of map) {
+          if (entry.ownerId !== 'local' || entry.idempotencyKey !== idempotencyKey) continue
+          if (expectedSessionId !== undefined && (entry.targetSessionId ?? null) !== expectedSessionId) continue
+          return existingId
+        }
+        return undefined
+      }
 
       if (kind === 'image') {
         if (!STAGED_TYPES.has(rawMediaType)) {
           return jsonRes(fail('This is not a photo DS Bot can send', 'bot/invalid'), 200)
+        }
+        const existingId = findIdempotentStaged(staged)
+        if (existingId !== undefined) {
+          void request.body?.cancel?.().catch(() => {})
+          return jsonRes(ok({ id: existingId }), 200)
         }
         const hostImageMax = ctx.get?.('attachments')?.imageLimits?.maxImageBytes
         const maxBytes = Number.isFinite(hostImageMax) && hostImageMax > 0
@@ -3376,12 +3412,24 @@ export function install(rt) {
         if (!read.bytes || read.bytes.length === 0) {
           return jsonRes(fail('This is not a photo DS Bot can send', 'bot/invalid'), 200)
         }
+        const existingAfterRead = findIdempotentStaged(staged)
+        if (existingAfterRead !== undefined) {
+          return jsonRes(ok({ id: existingAfterRead }), 200)
+        }
         const data = read.bytes.toString('base64')
         const now = Date.now()
         const byteLength = data.length
         pruneStaged(staged, byteLength, now)
         const id = randomUUID()
-        staged.set(id, { mediaType: rawMediaType, data, byteLength, ...(name ? { name } : {}), at: now, ownerId: 'local' })
+        staged.set(id, {
+          mediaType: rawMediaType,
+          data,
+          byteLength,
+          ...(name ? { name } : {}),
+          ...(idempotencyKey !== '' ? { idempotencyKey } : {}),
+          at: now,
+          ownerId: 'local',
+        })
         return jsonRes(ok({ id }), 200)
       }
 
@@ -3410,6 +3458,12 @@ export function install(rt) {
           || rt.roomOf?.(resolved) !== undefined
           || rt.botOf?.(resolved) !== undefined
         if (isOwned) targetSessionId = resolved
+      }
+
+      const existingFileId = findIdempotentStaged(stagedFiles, targetSessionId)
+      if (existingFileId !== undefined) {
+        void request.body?.cancel?.().catch(() => {})
+        return jsonRes(ok({ id: existingFileId }), 200)
       }
 
       if (targetSessionId !== null && request.body) {
@@ -3442,10 +3496,21 @@ export function install(rt) {
             data: streamChunks(),
             signal: request.signal ?? AbortSignal.timeout(120_000),
           })
+          const existingAfterStream = findIdempotentStaged(stagedFiles, targetSessionId)
+          if (existingAfterStream !== undefined) return jsonRes(ok({ id: existingAfterStream }), 200)
           const now = Date.now()
           pruneStaged(stagedFiles, 0, now)
           const id = randomUUID()
-          stagedFiles.set(id, { name, receiptId: receipt.receiptId, targetSessionId, byteLength: 0, fileSize: totalBytes, at: now, ownerId: 'local' })
+          stagedFiles.set(id, {
+            name,
+            receiptId: receipt.receiptId,
+            targetSessionId,
+            byteLength: 0,
+            fileSize: totalBytes,
+            ...(idempotencyKey !== '' ? { idempotencyKey } : {}),
+            at: now,
+            ownerId: 'local',
+          })
           return jsonRes(ok({ id }), 200)
         } catch (error) {
           if (tooLarge || error?.code === 'bot/refused') {
@@ -3463,7 +3528,14 @@ export function install(rt) {
       const now = Date.now()
       pruneStaged(stagedFiles, read.bytes.length, now)
       const id = randomUUID()
-      stagedFiles.set(id, { name, bytes: read.bytes, byteLength: read.bytes.length, at: now, ownerId: 'local' })
+      stagedFiles.set(id, {
+        name,
+        bytes: read.bytes,
+        byteLength: read.bytes.length,
+        ...(idempotencyKey !== '' ? { idempotencyKey } : {}),
+        at: now,
+        ownerId: 'local',
+      })
       return jsonRes(ok({ id }), 200)
     } catch (error) {
       if (request.signal?.aborted) return jsonRes(fail('Upload aborted', 'bot/aborted'), 200)

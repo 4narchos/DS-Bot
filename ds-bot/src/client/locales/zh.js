@@ -1825,6 +1825,7 @@ export const ZH = {
   'New browser tab': '新建浏览器页',
   Terminal: '终端',
   Files: '文件树',
+  'Start page': '开始页',
   'Close side chat': '关闭侧边对话',
   'Delete side chat': '删除侧边对话',
   'Ask without interrupting': '不打断当前工作，顺便问一句',
@@ -2283,6 +2284,10 @@ export const ZH = {
   'Some folders are not shown.': '还有一些文件夹没有显示。',
   'Waiting for sign-in…': '等待登录…',
   'This service needs an app client ID': '该服务需要应用 Client ID',
+  'Remote MCP unavailable': '暂不支持远程连接',
+  '{name} remote MCP only allows approved clients.': '{name} 远程 MCP 目前仅对官方白名单客户端开放。',
+  'Use the desktop local MCP server instead:': '可改用桌面端本地 MCP 服务：',
+  'Add local server': '添加本地服务',
   'Paste the address you land on': '粘贴跳转后的地址',
   'Finish sign-in': '完成登录',
   'Open {host}': '打开 {host}',
@@ -3411,6 +3416,7 @@ export const ZH = {
   "Context usage": "上下文占用",
   "Context": "上下文",
   "Free": "剩余",
+  "Reading session history timed out. Try again.": "读取会话历史超时，请重试。",
 }
 
 // Host errors stay English, since Bots read them too; they are translated where the

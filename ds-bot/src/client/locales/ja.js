@@ -1732,6 +1732,7 @@ export const JA = {
   "New browser tab": "新しいブラウザタブ",
   "Terminal": "ターミナル",
   "Files": "ファイル",
+  "Start page": "スタートページ",
   "Close side chat": "サイドチャットを閉じる",
   "Delete side chat": "サイドチャットを削除",
   "Ask without interrupting": "現在の作業を止めずに質問する",
@@ -2178,6 +2179,10 @@ export const JA = {
   "Some folders are not shown.": "一部のフォルダは表示されていません。",
   "Waiting for sign-in…": "サインインを待っています…",
   "This service needs an app client ID": "このサービスにはアプリの Client ID が必要です",
+  "Remote MCP unavailable": "リモート MCP は利用できません",
+  "{name} remote MCP only allows approved clients.": "{name} のリモート MCP は承認済みクライアントのみ許可しています。",
+  "Use the desktop local MCP server instead:": "代わりにデスクトップ版のローカル MCP サーバーを使用してください:",
+  "Add local server": "ローカルサーバーを追加",
   "Paste the address you land on": "リダイレクト先の URL を貼り付け",
   "Finish sign-in": "サインインを完了",
   "Open {host}": "{host} を開く",
@@ -3895,6 +3900,7 @@ export const JA = {
   "Title": "タイトル",
   "Owner": "担当",
   "Plugin": "プラグイン",
+  "Reading session history timed out. Try again.": "セッション履歴の読み込みがタイムアウトしました。もう一度お試しください。",
 }
 
 export const HOST_ERRORS_JA = [

@@ -1882,6 +1882,7 @@ var init_zh = __esm({
       "New browser tab": "新建浏览器页",
       Terminal: "终端",
       Files: "文件树",
+      "Start page": "开始页",
       "Close side chat": "关闭侧边对话",
       "Delete side chat": "删除侧边对话",
       "Ask without interrupting": "不打断当前工作，顺便问一句",
@@ -2340,6 +2341,10 @@ var init_zh = __esm({
       "Some folders are not shown.": "还有一些文件夹没有显示。",
       "Waiting for sign-in…": "等待登录…",
       "This service needs an app client ID": "该服务需要应用 Client ID",
+      "Remote MCP unavailable": "暂不支持远程连接",
+      "{name} remote MCP only allows approved clients.": "{name} 远程 MCP 目前仅对官方白名单客户端开放。",
+      "Use the desktop local MCP server instead:": "可改用桌面端本地 MCP 服务：",
+      "Add local server": "添加本地服务",
       "Paste the address you land on": "粘贴跳转后的地址",
       "Finish sign-in": "完成登录",
       "Open {host}": "打开 {host}",
@@ -3466,7 +3471,8 @@ var init_zh = __esm({
       "Context usage: {pct}%": "上下文占用：{pct}%",
       "Context usage": "上下文占用",
       "Context": "上下文",
-      "Free": "剩余"
+      "Free": "剩余",
+      "Reading session history timed out. Try again.": "读取会话历史超时，请重试。"
     };
     HOST_ERRORS = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "这些外观设置只能在电脑上修改：$1"],
@@ -6029,6 +6035,7 @@ var init_ja = __esm({
       "New browser tab": "新しいブラウザタブ",
       "Terminal": "ターミナル",
       "Files": "ファイル",
+      "Start page": "スタートページ",
       "Close side chat": "サイドチャットを閉じる",
       "Delete side chat": "サイドチャットを削除",
       "Ask without interrupting": "現在の作業を止めずに質問する",
@@ -6475,6 +6482,10 @@ var init_ja = __esm({
       "Some folders are not shown.": "一部のフォルダは表示されていません。",
       "Waiting for sign-in…": "サインインを待っています…",
       "This service needs an app client ID": "このサービスにはアプリの Client ID が必要です",
+      "Remote MCP unavailable": "リモート MCP は利用できません",
+      "{name} remote MCP only allows approved clients.": "{name} のリモート MCP は承認済みクライアントのみ許可しています。",
+      "Use the desktop local MCP server instead:": "代わりにデスクトップ版のローカル MCP サーバーを使用してください:",
+      "Add local server": "ローカルサーバーを追加",
       "Paste the address you land on": "リダイレクト先の URL を貼り付け",
       "Finish sign-in": "サインインを完了",
       "Open {host}": "{host} を開く",
@@ -8189,7 +8200,8 @@ var init_ja = __esm({
       "Task": "タスク",
       "Title": "タイトル",
       "Owner": "担当",
-      "Plugin": "プラグイン"
+      "Plugin": "プラグイン",
+      "Reading session history timed out. Try again.": "セッション履歴の読み込みがタイムアウトしました。もう一度お試しください。"
     };
     HOST_ERRORS_JA = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "これらの外観設定はこのコンピューターでのみ変更できます: $1"],
@@ -10714,6 +10726,7 @@ var init_ko = __esm({
       "New browser tab": "새 브라우저 탭",
       Terminal: "터미널",
       Files: "파일 트리",
+      "Start page": "시작 페이지",
       "Close side chat": "사이드 채팅 닫기",
       "Delete side chat": "사이드 채팅 삭제",
       "Ask without interrupting": "현재 작업을 방해하지 않고 질문하기",
@@ -11165,6 +11178,10 @@ var init_ko = __esm({
       "Some folders are not shown.": "일부 폴더가 표시되지 않았습니다.",
       "Waiting for sign-in…": "로그인 대기 중…",
       "This service needs an app client ID": "이 서비스는 앱 Client ID가 필요합니다",
+      "Remote MCP unavailable": "원격 MCP 사용 불가",
+      "{name} remote MCP only allows approved clients.": "{name} 원격 MCP는 승인된 클라이언트만 허용합니다.",
+      "Use the desktop local MCP server instead:": "대신 데스크톱 로컬 MCP 서버를 사용하세요:",
+      "Add local server": "로컬 서버 추가",
       "Paste the address you land on": "리디렉션된 주소 붙여넣기",
       "Finish sign-in": "로그인 완료",
       "Open {host}": "{host} 열기",
@@ -12881,7 +12898,8 @@ var init_ko = __esm({
       "Task": "작업",
       "Title": "제목",
       "Owner": "담당자",
-      "Plugin": "플러그인"
+      "Plugin": "플러그인",
+      "Reading session history timed out. Try again.": "세션 기록을 읽는 중 시간이 초과되었습니다. 다시 시도해 주세요."
     };
     HOST_ERRORS_KO = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "이러한 모양 설정은 이 컴퓨터에서만 변경할 수 있습니다: $1"],
@@ -15407,6 +15425,7 @@ var init_es = __esm({
       "New browser tab": "Nueva pestaña del navegador",
       Terminal: "Terminal",
       Files: "Archivos",
+      "Start page": "Página de inicio",
       "Close side chat": "Cerrar chat lateral",
       "Delete side chat": "Eliminar chat lateral",
       "Ask without interrupting": "Preguntar sin interrumpir",
@@ -15858,6 +15877,10 @@ var init_es = __esm({
       "Some folders are not shown.": "Algunas carpetas no se muestran.",
       "Waiting for sign-in…": "Esperando inicio de sesión…",
       "This service needs an app client ID": "Este servicio necesita un Client ID de aplicación",
+      "Remote MCP unavailable": "MCP remoto no disponible",
+      "{name} remote MCP only allows approved clients.": "El servidor MCP remoto de {name} solo permite clientes aprobados.",
+      "Use the desktop local MCP server instead:": "Usa en su lugar el servidor MCP local de escritorio:",
+      "Add local server": "Añadir servidor local",
       "Paste the address you land on": "Pega la dirección a la que llegues",
       "Finish sign-in": "Finalizar inicio de sesión",
       "Open {host}": "Abrir {host}",
@@ -17574,7 +17597,8 @@ var init_es = __esm({
       "Task": "Tarea",
       "Title": "Título",
       "Owner": "Responsable",
-      "Plugin": "Plugin"
+      "Plugin": "Plugin",
+      "Reading session history timed out. Try again.": "Se agotó el tiempo al leer el historial de la sesión. Inténtalo de nuevo."
     };
     HOST_ERRORS_ES = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Estos ajustes de apariencia solo se pueden cambiar en este ordenador: $1"],
@@ -20063,6 +20087,7 @@ var init_fr = __esm({
       "New browser tab": "Nouvel onglet de navigateur",
       "Terminal": "Terminal",
       "Files": "Fichiers",
+      "Start page": "Page de démarrage",
       "Close side chat": "Fermer la discussion parallèle",
       "Delete side chat": "Supprimer la discussion parallèle",
       "Ask without interrupting": "Poser une question sans interrompre",
@@ -20509,6 +20534,10 @@ var init_fr = __esm({
       "Some folders are not shown.": "Certains dossiers ne sont pas affichés.",
       "Waiting for sign-in…": "En attente de connexion…",
       "This service needs an app client ID": "Ce service nécessite un Client ID d’application",
+      "Remote MCP unavailable": "MCP distant indisponible",
+      "{name} remote MCP only allows approved clients.": "Le MCP distant de {name} n’autorise que les clients approuvés.",
+      "Use the desktop local MCP server instead:": "Utilisez plutôt le serveur MCP local de l’application de bureau :",
+      "Add local server": "Ajouter le serveur local",
       "Paste the address you land on": "Collez l’adresse de redirection",
       "Finish sign-in": "Terminer la connexion",
       "Open {host}": "Ouvrir {host}",
@@ -22223,7 +22252,8 @@ var init_fr = __esm({
       "Task": "Tâche",
       "Title": "Titre",
       "Owner": "Responsable",
-      "Plugin": "Plugin"
+      "Plugin": "Plugin",
+      "Reading session history timed out. Try again.": "Délai dépassé lors de la lecture de l’historique de session. Réessayez."
     };
     HOST_ERRORS_FR = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Ces réglages d’apparence ne peuvent être modifiés que sur cet ordinateur : $1"],
@@ -24748,6 +24778,7 @@ var init_de = __esm({
       "New browser tab": "Neuer Browser-Tab",
       Terminal: "Terminal",
       Files: "Dateien",
+      "Start page": "Startseite",
       "Close side chat": "Nebenchat schließen",
       "Delete side chat": "Nebenchat löschen",
       "Ask without interrupting": "Nebenbei fragen, ohne die laufende Arbeit zu unterbrechen",
@@ -25199,6 +25230,10 @@ var init_de = __esm({
       "Some folders are not shown.": "Einige Ordner werden nicht angezeigt.",
       "Waiting for sign-in…": "Wartet auf Anmeldung…",
       "This service needs an app client ID": "Dieser Dienst benötigt eine App-Client-ID",
+      "Remote MCP unavailable": "Remote-MCP nicht verfügbar",
+      "{name} remote MCP only allows approved clients.": "Der Remote-MCP-Server von {name} lässt nur freigegebene Clients zu.",
+      "Use the desktop local MCP server instead:": "Verwende stattdessen den lokalen Desktop-MCP-Server:",
+      "Add local server": "Lokalen Server hinzufügen",
       "Paste the address you land on": "Zieladresse nach der Weiterleitung einfügen",
       "Finish sign-in": "Anmeldung abschließen",
       "Open {host}": "{host} öffnen",
@@ -26915,7 +26950,8 @@ var init_de = __esm({
       "Task": "Aufgabe",
       "Title": "Titel",
       "Owner": "Zuständig",
-      "Plugin": "Plugin"
+      "Plugin": "Plugin",
+      "Reading session history timed out. Try again.": "Zeitüberschreitung beim Lesen des Sitzungsverlaufs. Bitte erneut versuchen."
     };
     HOST_ERRORS_DE = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Diese Darstellungseinstellungen können nur auf diesem Computer geändert werden: $1"],
@@ -27918,14 +27954,15 @@ function presetText(key) {
   return typeof value === "string" && value !== key ? value : void 0;
 }
 function hostText(message) {
+  const normalized2 = message === "session observation was aborted" ? "Reading session history timed out. Try again." : message;
   const lang = resolveLangKey(language());
-  if (lang === "en") return message;
+  if (lang === "en") return normalized2;
   const pack = loadedPacks.get(lang);
-  if (pack?.dict && Object.hasOwn(pack.dict, message)) return t(message);
+  if (pack?.dict && Object.hasOwn(pack.dict, normalized2)) return t(normalized2);
   for (const [pattern, template] of HOST_ERROR_TABLE[lang] ?? []) {
-    if (pattern.test(message)) return message.replace(pattern, template);
+    if (pattern.test(normalized2)) return normalized2.replace(pattern, template);
   }
-  return message;
+  return normalized2;
 }
 function applyLocalAgentTemplate(message, pattern, template) {
   return message.replace(pattern, (...args) => {
@@ -29335,7 +29372,7 @@ var init_read_page = __esm({
   }
 });
 
-// src/client/new-part-syntax.js
+// src/shared/new-part-syntax.js
 function parseNewPartLine(line) {
   const trimmed2 = String(line ?? "").trim();
   if (!trimmed2.startsWith("/")) return null;
@@ -29352,7 +29389,7 @@ function parseNewPartLine(line) {
 }
 var NEW_PART_ALIASES;
 var init_new_part_syntax = __esm({
-  "src/client/new-part-syntax.js"() {
+  "src/shared/new-part-syntax.js"() {
     NEW_PART_ALIASES = Object.freeze(["换段", "新的一段", "换到新的一段"]);
   }
 });
@@ -40760,6 +40797,7 @@ function teamActions({ call: call2, after, partFor, roster, ui, live: live2, car
         sessionId: partFor(sessionId),
         text,
         requestId: request2.requestId,
+        ...options.fresh === true ? { fresh: true } : {},
         ...options.mode === "steer" || options.mode === "queue" ? { mode: options.mode } : {},
         ...options.images?.length ? { images: options.images } : {},
         ...options.files?.length ? { files: options.files } : {}
@@ -40778,7 +40816,8 @@ function teamActions({ call: call2, after, partFor, roster, ui, live: live2, car
           }
           if (!updateSendRequest(request2, error) || explicitRequestId) throw error;
           try {
-            return await dispatch({ ...payload, requestId: request2.requestId });
+            const { fresh: _fresh, ...retryPayload } = payload;
+            return await dispatch({ ...retryPayload, requestId: request2.requestId });
           } catch (retryError) {
             if (deliveryPhaseOf(retryError) === DELIVERY_PHASE.DELIVERED_UNKNOWN) {
               request2.phase = DELIVERY_PHASE.DELIVERED_UNKNOWN;
@@ -41990,6 +42029,8 @@ function assembleTeamActions({
     openFiles: () => host.openFiles?.(actions),
     canOpenTerminal: () => Boolean(host.canOpenTerminal?.()),
     newTerminal: () => host.newTerminal?.(actions),
+    canOpenRightStart: () => Boolean(host.canOpenRightStart?.()),
+    openRightStart: () => host.openRightStart?.(actions),
     watchAgentTerminals: (sessionId) => host.watchAgentTerminals?.(sessionId, actions) ?? (() => {
     }),
     canReferenceChat: () => Boolean(host.canReferenceChat?.()),
@@ -50854,32 +50895,206 @@ var margin = (side2, width, style) => {
   else style.removeProperty("width");
 };
 var roomHold = 0;
+var leftOwner = null;
+var DEFAULT_HOLD_OWNER = /* @__PURE__ */ Symbol("default-hold");
+var holdOwners = /* @__PURE__ */ new Set();
+var inlineTransitionOwners = /* @__PURE__ */ new Set();
+var touchedPanes = /* @__PURE__ */ new Map();
+var leftStack = [];
+var pruneLeftStack = () => {
+  const currentDoc = typeof document === "undefined" ? null : document;
+  for (let i = leftStack.length - 1; i >= 0; i -= 1) {
+    const entry = leftStack[i];
+    const staleDoc = currentDoc !== null && entry.doc !== null && entry.doc !== currentDoc;
+    const dead = typeof entry.isAlive === "function" && !entry.isAlive();
+    if (staleDoc || dead) leftStack.splice(i, 1);
+  }
+};
+var pickLeftEntry = () => {
+  pruneLeftStack();
+  for (let i = leftStack.length - 1; i >= 0; i -= 1) {
+    if (leftStack[i].visible) return leftStack[i];
+  }
+  return leftStack.at(-1) ?? null;
+};
+var canWriteLeft = (owner) => owner === void 0 || owner !== null && leftOwner === owner;
+var clearColumnLeft = (clearTransition = false) => {
+  if (typeof document === "undefined") return;
+  for (const col of document.querySelectorAll("[data-bt-center]")) {
+    writeMargin("left", null, col.style);
+    if (clearTransition && inlineTransitionOwners.size === 0) col.style.removeProperty("transition");
+  }
+};
+var restoreTrackedPanes = () => {
+  for (const [pane, entry] of touchedPanes) {
+    if (pane.isConnected && pane.style.left === entry.written) {
+      pane.style.left = entry.saved;
+    }
+  }
+  touchedPanes.clear();
+};
+var clearRuleHoldIfIdle = () => {
+  if (holdOwners.size > 0 || typeof document === "undefined") return;
+  cancelAnimationFrame(roomHold);
+  roomHold = 0;
+  roomRule().style.removeProperty("transition");
+};
 var chatRoom = {
   /** The margin the Bot panel takes on the right, in px, or null for the shell's own. */
   setRight(width) {
     margin("right", width, roomRule().style);
   },
+  /** Claim or update ownership of the left-column offset; visible owners take priority over hidden ones. */
+  claimLeft(owner, options = {}) {
+    if (owner === void 0 || owner === null) return false;
+    const { visible = true, onRestore, isAlive } = typeof options === "function" ? { visible: true, onRestore: options } : options;
+    const doc = typeof document === "undefined" ? null : document;
+    pruneLeftStack();
+    const prev = leftOwner;
+    const idx = leftStack.findIndex((entry) => entry.owner === owner);
+    if (idx !== -1) {
+      leftStack[idx].visible = visible;
+      leftStack[idx].doc = doc;
+      if (onRestore !== void 0) leftStack[idx].onRestore = onRestore;
+      if (isAlive !== void 0) leftStack[idx].isAlive = isAlive;
+    } else {
+      leftStack.push({ owner, visible, onRestore, isAlive, doc });
+    }
+    const nextEntry = pickLeftEntry();
+    const next = nextEntry?.owner ?? null;
+    const changed = prev !== next;
+    leftOwner = next;
+    if (changed && prev !== null) {
+      const hadRuleHold = holdOwners.delete(prev);
+      const hadInlineTransition = inlineTransitionOwners.delete(prev);
+      clearColumnLeft(hadInlineTransition);
+      restoreTrackedPanes();
+      if (hadRuleHold) clearRuleHoldIfIdle();
+      if (nextEntry !== null && next !== owner) nextEntry.onRestore?.();
+    }
+    return leftOwner === owner;
+  },
+  /** Whether `owner` is currently registered in the left-owner stack. */
+  isLeftTracked(owner) {
+    return owner !== void 0 && owner !== null && leftStack.some((entry) => entry.owner === owner);
+  },
+  /** Whether `owner` currently holds the left-column offset. */
+  isLeftOwner(owner) {
+    return owner !== void 0 && owner !== null && leftOwner === owner;
+  },
+  /**
+   * Release the left-column offset while `owner` is tracked (or active),
+   * handing ownership back to the highest-priority remaining live owner if any,
+   * or resetting unconditionally when `owner` is omitted (`undefined`).
+   */
+  releaseLeft(owner) {
+    if (owner === null) return false;
+    if (owner === void 0) {
+      const prev = leftOwner;
+      leftOwner = null;
+      leftStack.length = 0;
+      const hadRuleHold2 = prev !== null && holdOwners.delete(prev);
+      const hadInlineTransition2 = prev !== null && inlineTransitionOwners.delete(prev);
+      if (typeof document !== "undefined") {
+        clearColumnLeft(hadInlineTransition2);
+        restoreTrackedPanes();
+        if (hadRuleHold2) clearRuleHoldIfIdle();
+        margin("left", null, roomRule().style);
+        document.documentElement?.style?.setProperty("--bt-left-inset", "0px");
+      }
+      return true;
+    }
+    const idx = leftStack.findIndex((entry) => entry.owner === owner);
+    if (idx !== -1) leftStack.splice(idx, 1);
+    if (leftOwner !== owner) return false;
+    const hadRuleHold = holdOwners.delete(owner);
+    const hadInlineTransition = inlineTransitionOwners.delete(owner);
+    const next = pickLeftEntry();
+    if (next !== null) {
+      leftOwner = next.owner;
+      if (typeof document !== "undefined") {
+        clearColumnLeft(hadInlineTransition);
+        restoreTrackedPanes();
+        if (hadRuleHold) clearRuleHoldIfIdle();
+      }
+      next.onRestore?.();
+      return true;
+    }
+    leftOwner = null;
+    if (typeof document !== "undefined") {
+      clearColumnLeft(hadInlineTransition);
+      restoreTrackedPanes();
+      if (hadRuleHold) clearRuleHoldIfIdle();
+      margin("left", null, roomRule().style);
+      document.documentElement?.style?.setProperty("--bt-left-inset", "0px");
+    }
+    return true;
+  },
   /** The margin our own left column takes while the shell sidebar is collapsed. */
-  setLeft(width) {
+  setLeft(width, owner) {
+    if (!canWriteLeft(owner)) return;
+    if (owner === void 0 && width === null) leftOwner = null;
     margin("left", width, roomRule().style);
   },
   /** The width full-width host rows must leave clear for our docked left column. */
-  setLeftInset(width) {
+  setLeftInset(width, owner) {
+    if (!canWriteLeft(owner)) return;
     if (typeof document === "undefined") return;
     document.documentElement?.style?.setProperty("--bt-left-inset", `${Math.max(0, Math.round(width))}px`);
   },
-  setColumnLeft(column, width) {
+  setColumnLeft(column, width, owner) {
+    if (!canWriteLeft(owner)) return;
     writeMargin("left", width, column.style);
   },
+  /** Write an inline transition on a center column, tracked separately from rule-level holds. */
+  setColumnTransition(column, value, owner = DEFAULT_HOLD_OWNER) {
+    if (owner === null) return;
+    if (owner !== DEFAULT_HOLD_OWNER && !canWriteLeft(owner)) return;
+    inlineTransitionOwners.add(owner);
+    column.style.setProperty("transition", value, "important");
+  },
+  /** Release an owner's inline transition claim and remove the inline property when no owner remains. */
+  clearColumnTransitions(columns2, owner = DEFAULT_HOLD_OWNER) {
+    if (owner === null) return;
+    const hadOwner = inlineTransitionOwners.delete(owner);
+    if (owner !== DEFAULT_HOLD_OWNER && !canWriteLeft(owner) && !hadOwner) return;
+    if (inlineTransitionOwners.size > 0) return;
+    for (const column of columns2) column.style.removeProperty("transition");
+  },
+  /** Write a pane's inline `left` during left-column drag/spring while recording its pre-drag baseline. */
+  setPaneLeft(pane, leftPx, owner) {
+    if (!canWriteLeft(owner)) return;
+    const next = `${leftPx}px`;
+    const existing = touchedPanes.get(pane);
+    if (existing === void 0) touchedPanes.set(pane, { saved: pane.style.left, written: next });
+    else existing.written = next;
+    pane.style.left = next;
+  },
+  /** Restore any panes still holding this owner's transient inline `left`, or drop tracking when landed. */
+  finishPanes(owner, { restore = false } = {}) {
+    if (!canWriteLeft(owner)) return;
+    if (restore) restoreTrackedPanes();
+    else touchedPanes.clear();
+  },
   /** While on, a margin change lands at once instead of gliding. */
-  hold(on2) {
-    cancelAnimationFrame(roomHold);
+  hold(on2, owner = DEFAULT_HOLD_OWNER) {
+    if (owner === null) return;
     if (on2) {
-      roomRule().style.setProperty("transition", "none", "important");
+      if (owner !== DEFAULT_HOLD_OWNER && !canWriteLeft(owner)) return;
+      holdOwners.add(owner);
+      cancelAnimationFrame(roomHold);
+      roomHold = 0;
+      if (typeof document !== "undefined") roomRule().style.setProperty("transition", "none", "important");
       return;
     }
+    holdOwners.delete(owner);
+    if (holdOwners.size > 0 || typeof document === "undefined") return;
+    cancelAnimationFrame(roomHold);
     roomHold = requestAnimationFrame(() => {
-      roomHold = requestAnimationFrame(() => roomRule().style.removeProperty("transition"));
+      roomHold = requestAnimationFrame(() => {
+        roomHold = 0;
+        if (holdOwners.size === 0) roomRule().style.removeProperty("transition");
+      });
     });
   },
   /** The columns themselves, for a drag's per-frame writes. */
@@ -76140,6 +76355,7 @@ function statusText2(connector) {
     if (connector.pending) return t("Waiting for sign-in…");
     return cliSetupText(connector.cli?.setup) ?? t("Connecting…");
   }
+  if ((connector.state === "off" || connector.state === "needs-sign-in") && connector.auth?.allowlist && !connector.auth.client?.id) return t("Remote MCP unavailable");
   if (connector.state === "needs-sign-in") return t("Sign in again");
   if (connector.state === "needs-client") return t("This service needs an app client ID");
   if (connector.state === "error") return t("Could not connect: {error}", { error: hostText(connector.error ?? "") });
@@ -76272,6 +76488,43 @@ function ClientPanel({ connector, actions, run: run2 }) {
       (0, import_react57.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => void run2(actions.connectorCancel(connector.id)) }, t("Cancel")),
       (0, import_react57.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: clientId.trim() === "", onClick: () => void run2(actions.connectorClient(connector.id, clientId.trim(), clientSecret.trim() || void 0)) }, t("Continue"))
     )
+  );
+}
+function AllowlistPanel({ connector, onUseLocal, readOnly = false }) {
+  const allowlist = connector.auth?.allowlist;
+  const localUrl = allowlist?.localUrl;
+  const docsUrl = allowlist?.docsUrl;
+  const copies = (0, import_react57.useSyncExternalStore)(watchCopies, () => localUrl ? codeCopies.get(localUrl) ?? 0 : 0);
+  return (0, import_react57.createElement)(
+    "div",
+    { className: "bt-connector-form" },
+    (0, import_react57.createElement)(
+      "div",
+      { className: "bt-connector-setup" },
+      (0, import_react57.createElement)("span", null, t("{name} remote MCP only allows approved clients.", { name: connector.name })),
+      localUrl ? (0, import_react57.createElement)(
+        "div",
+        null,
+        (0, import_react57.createElement)("span", null, t("Use the desktop local MCP server instead:")),
+        (0, import_react57.createElement)(
+          "div",
+          { className: "bt-connector-setup-uri" },
+          (0, import_react57.createElement)("code", { className: "bt-connector-uri" }, localUrl),
+          (0, import_react57.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => void copyCode(localUrl) }, t("Copy")),
+          copies > 0 ? (0, import_react57.createElement)(
+            "span",
+            { className: "bt-connector-copied", role: "status" },
+            (0, import_react57.createElement)("span", { key: copies, className: "bt-connector-copied-text" }, (0, import_react57.createElement)(CheckIcon), t("Copied to clipboard"))
+          ) : null
+        )
+      ) : null
+    ),
+    docsUrl || localUrl && onUseLocal && !readOnly ? (0, import_react57.createElement)(
+      "div",
+      { className: "bt-connector-form-row" },
+      docsUrl ? (0, import_react57.createElement)("button", { type: "button", className: "bt-connector-link", onClick: () => openPage(docsUrl) }, t("Official help")) : (0, import_react57.createElement)("span", { className: "bt-connector-wait" }),
+      localUrl && onUseLocal && !readOnly ? (0, import_react57.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => onUseLocal({ name: `${connector.name} Local`, url: localUrl }) }, t("Add local server")) : null
+    ) : null
   );
 }
 function TokenPanel({ connector, actions, run: run2, onDone }) {
@@ -76585,7 +76838,7 @@ function CliPanel({ connector, actions, run: run2, onCliConnect, readOnly, busy 
     )
   );
 }
-function ConnectorRow({ connector, actions, readOnly = false, initialError = null }) {
+function ConnectorRow({ connector, actions, readOnly = false, initialError = null, onUseLocal = null }) {
   const [form, setForm] = (0, import_react57.useState)(null);
   const [busy, setBusy] = (0, import_react57.useState)(false);
   const [error, setError] = (0, import_react57.useState)(initialError);
@@ -76612,6 +76865,7 @@ function ConnectorRow({ connector, actions, readOnly = false, initialError = nul
     }).finally(() => setBusy(false));
   };
   const on2 = connector.state !== "off" && connector.state !== "needs-client";
+  const allowlistBlocked = (connector.state === "off" || connector.state === "needs-sign-in") && Boolean(connector.auth?.allowlist && !connector.auth.client?.id);
   const pending = connector.pending;
   const installingCli = connector.state === "connecting" && Boolean(connector.cli?.setup) && !pending;
   const isDualSetup = connector.auth?.kind === "cli" && !readOnly && connector.state !== "ready" && !installingCli && !pending;
@@ -76624,7 +76878,7 @@ function ConnectorRow({ connector, actions, readOnly = false, initialError = nul
     void run2(actions.connectorConnect(connector.id, connector.auth?.kind === "cli" ? { mode: "cli" } : {}), (view) => openSignIn(win, connector.id, view), () => win.close());
   };
   const connect = () => {
-    if (readOnly) return void 0;
+    if (readOnly || allowlistBlocked) return void 0;
     if (connector.auth?.kind === "none") return void run2(actions.connectorConnect(connector.id, {}));
     if (connector.auth?.kind === "cli") return signIn();
     if (connector.auth?.kind === "key") return setForm("token");
@@ -76636,6 +76890,7 @@ function ConnectorRow({ connector, actions, readOnly = false, initialError = nul
   } }, label);
   let actionsNode = null;
   if (pending || form || connector.state === "needs-client") actionsNode = null;
+  else if (allowlistBlocked) actionsNode = connector.state === "needs-sign-in" ? button(connector.custom ? t("Remove") : t("Disconnect"), () => void run2(actions.connectorDisconnect(connector.id))) : null;
   else if (installingCli) actionsNode = button(t("Cancel"), () => void run2(actions.connectorCancel(connector.id)));
   else if (isDualSetup) actionsNode = on2 ? button(t("Disconnect"), () => void run2(actions.connectorDisconnect(connector.id))) : null;
   else if (connector.state === "needs-sign-in") actionsNode = [button(t("Sign in again"), signIn), button(t("Disconnect"), () => void run2(actions.connectorDisconnect(connector.id)))];
@@ -76682,6 +76937,7 @@ function ConnectorRow({ connector, actions, readOnly = false, initialError = nul
       setXMode(next);
       setError(null);
     } }) : null,
+    allowlistBlocked && !pending?.kind ? (0, import_react57.createElement)(AllowlistPanel, { connector, onUseLocal, readOnly }) : null,
     !readOnly && connector.state === "needs-client" && !pending?.kind ? (0, import_react57.createElement)(ClientPanel, { connector, actions, run: run2 }) : null,
     !readOnly && form === "token" ? (0, import_react57.createElement)(TokenPanel, { connector, actions, run: run2, onDone: () => {
       setForm(null);
@@ -76953,10 +77209,10 @@ function MailCatalogRow({ mail, actions, readOnly = false }) {
     !readOnly && open ? (0, import_react57.createElement)(MailForm, { mail, actions, onClose: () => setOpen(false) }) : null
   );
 }
-function AddMenu({ actions, run: run2, initialKind = null, onCancel = null, readOnly = false }) {
+function AddMenu({ actions, run: run2, initialKind = null, initialName = "", initialUrl = "", onCancel = null, readOnly = false }) {
   const [kind, setKind] = (0, import_react57.useState)(initialKind);
-  const [name, setName] = (0, import_react57.useState)("");
-  const [url, setUrl] = (0, import_react57.useState)("");
+  const [name, setName] = (0, import_react57.useState)(initialName);
+  const [url, setUrl] = (0, import_react57.useState)(initialUrl);
   const [oauth, setOauth] = (0, import_react57.useState)(false);
   const [command, setCommand] = (0, import_react57.useState)("");
   const [found, setFound] = (0, import_react57.useState)(null);
@@ -84511,6 +84767,8 @@ function TeamSidebar(props) {
   const settleTimer = (0, import_react69.useRef)(0);
   const springTimer = (0, import_react69.useRef)(0);
   const activeDrag = (0, import_react69.useRef)(null);
+  const roomOwner = (0, import_react69.useRef)(null);
+  if (roomOwner.current === null) roomOwner.current = {};
   const dragRef = (0, import_react69.useRef)(drag);
   dragRef.current = drag;
   const collapsedWidthRef = (0, import_react69.useRef)(collapsedWidth);
@@ -84520,15 +84778,16 @@ function TeamSidebar(props) {
   const correctRoom = () => {
     const m = modeRef.current;
     const state = slideRef.current;
-    if (typeof document === "undefined" || m !== "open" && m !== "rail" || activeDrag.current || state?.springs?.isRunning()) return;
-    const panel = document.querySelector?.(".bt-leftcol");
+    if (typeof document === "undefined" || !chatRoom.isLeftOwner(roomOwner.current) || m !== "open" && m !== "rail" || activeDrag.current || state?.springs?.isRunning()) return;
+    const panel = leftColRef.current;
+    if (!panel || panel.isConnected === false || panel.hasAttribute?.("data-leaving")) return;
     const column = document.querySelector?.("[data-bt-center]");
-    if (!panel || !column) return;
+    if (!column) return;
     const current2 = parseFloat(document.defaultView?.getComputedStyle(column).marginLeft) || 0;
     const next = measuredLeftInset(panel.getBoundingClientRect().right, column.getBoundingClientRect().left, current2);
     if (next - current2 < 0.5) return;
     if (state) state.finalMargin = next;
-    chatRoom.setLeft(next);
+    chatRoom.setLeft(next, roomOwner.current);
   };
   const slideRef = (0, import_react69.useRef)(null);
   if (slideRef.current === null) {
@@ -84549,16 +84808,19 @@ function TeamSidebar(props) {
       activePanes: [],
       snapPx: snapPx2,
       clearInline(restorePanes) {
-        for (const col of state.activeCols) chatRoom.setColumnLeft(col, null);
+        for (const col of state.activeCols) chatRoom.setColumnLeft(col, null, roomOwner.current);
         state.activeCols = [];
-        for (const pane of state.activePanes) {
-          if (restorePanes && pane.isConnected) pane.style.left = `${state.finalPushed}px`;
+        if (restorePanes && chatRoom.isLeftOwner(roomOwner.current)) {
+          for (const pane of state.activePanes) {
+            if (pane.isConnected) pane.style.left = `${state.finalPushed}px`;
+          }
+          chatRoom.finishPanes(roomOwner.current, { restore: false });
         }
         state.activePanes = [];
       },
       settle() {
         state.springs.stop();
-        if (typeof document !== "undefined") chatRoom.setLeft(state.finalMargin);
+        if (typeof document !== "undefined") chatRoom.setLeft(state.finalMargin, roomOwner.current);
         state.clearInline(true);
         const col = leftColRef.current;
         if (col) {
@@ -84595,14 +84857,14 @@ function TeamSidebar(props) {
           col.style.transform = `translate3d(${Math.min(0, slide - width)}px,0,0)`;
         }
         if (state.activeCols.length > 0) {
-          for (const center of state.activeCols) chatRoom.setColumnLeft(center, margin2);
+          for (const center of state.activeCols) chatRoom.setColumnLeft(center, margin2, roomOwner.current);
         } else if (typeof document !== "undefined") {
-          chatRoom.setLeft(margin2);
+          chatRoom.setLeft(margin2, roomOwner.current);
         }
-        for (const pane of state.activePanes) pane.style.left = `${paneLeft}px`;
+        for (const pane of state.activePanes) chatRoom.setPaneLeft(pane, paneLeft, roomOwner.current);
         return;
       }
-      if (typeof document !== "undefined") chatRoom.setLeft(state.finalMargin);
+      if (typeof document !== "undefined") chatRoom.setLeft(state.finalMargin, roomOwner.current);
       state.clearInline(true);
       if (col) {
         delete col.dataset.sliding;
@@ -84613,10 +84875,31 @@ function TeamSidebar(props) {
     });
     slideRef.current = state;
   }
+  const restoreOwnRoom = () => {
+    const state = slideRef.current;
+    if (!state || typeof document === "undefined" || typeof document.createElement !== "function") return;
+    chatRoom.setLeftInset(modeRef.current === "hidden" ? 0 : state.finalPushed, roomOwner.current);
+    chatRoom.setLeft(state.finalMargin, roomOwner.current);
+    correctRoom();
+  };
+  const releasedRef = (0, import_react69.useRef)(false);
+  const isOwnerAlive = () => {
+    const col = leftColRef.current;
+    return col === null || col.isConnected && (typeof document === "undefined" || col.ownerDocument === document);
+  };
+  (0, import_react69.useLayoutEffect)(() => {
+    if (typeof document !== "undefined") {
+      chatRoom.claimLeft(roomOwner.current, { visible: modeRef.current !== "hidden", onRestore: restoreOwnRoom, isAlive: isOwnerAlive });
+    }
+  }, []);
   (0, import_react69.useLayoutEffect)(() => {
     if (typeof document === "undefined") return;
+    chatRoom.claimLeft(roomOwner.current, { visible: mode !== "hidden", onRestore: restoreOwnRoom, isAlive: isOwnerAlive });
     const state = slideRef.current;
     const current2 = activeDrag.current;
+    if (state.initialized && state.finalPushed !== pushed && (current2 === null || current2.settling)) {
+      chatRoom.finishPanes(roomOwner.current, { restore: false });
+    }
     let abortedDrag = false;
     if (current2 !== null && (mode === "hidden" || current2.settling && (mode !== current2.landedMode || pushed !== current2.landedPushed))) {
       current2.cancel(false);
@@ -84624,7 +84907,9 @@ function TeamSidebar(props) {
     }
     if (mode !== "hidden") setHeldMode(mode);
     const docked = shown !== "drawer";
-    chatRoom.setLeftInset(mode === "hidden" ? 0 : pushed);
+    if (mode !== "hidden" || chatRoom.isLeftOwner(roomOwner.current)) {
+      chatRoom.setLeftInset(mode === "hidden" ? 0 : pushed, roomOwner.current);
+    }
     if (activeDrag.current !== null) {
       state.springs.seed({ slide: targetSlide, margin: targetMargin, pane: pushed });
       state.docked = docked;
@@ -84634,7 +84919,7 @@ function TeamSidebar(props) {
       state.finalPushed = pushed;
       state.prevHidden = mode === "hidden";
       state.prevViewport = frameSnap.viewport;
-      chatRoom.setLeft(targetMargin);
+      chatRoom.setLeft(targetMargin, roomOwner.current);
       return;
     }
     const isHidden = mode === "hidden";
@@ -84674,14 +84959,14 @@ function TeamSidebar(props) {
       const startPushed = docked ? ourWidth : RAIL_WIDTH;
       const startMargin = Math.max(0, startPushed - collapsedWidth);
       state.springs.seed({ slide: ourWidth, margin: startMargin, pane: startPushed });
-      chatRoom.setLeft(startMargin);
+      chatRoom.setLeft(startMargin, roomOwner.current);
     }
     state.activeCols = chatRoom.columns();
     state.activePanes = [...document.querySelectorAll(".bt-pane")];
     const liveNow = state.springs.current();
-    if (liveNow !== null && state.activePanes.length > 0) {
+    if (liveNow !== null && state.activePanes.length > 0 && chatRoom.isLeftOwner(roomOwner.current)) {
       const paneNow = docked ? Math.max(0, Math.min(ourWidth, state.snapPx(liveNow.slide))) : Math.max(0, state.snapPx(liveNow.pane));
-      for (const pane of state.activePanes) pane.style.left = `${paneNow}px`;
+      for (const pane of state.activePanes) chatRoom.setPaneLeft(pane, paneNow, roomOwner.current);
     }
     if (!isHidden && !inFlight && col) {
       col.dataset.sliding = "";
@@ -84693,23 +84978,40 @@ function TeamSidebar(props) {
     if (typeof document === "undefined" || mode !== "open" && mode !== "rail") return;
     correctRoom();
     const observer2 = typeof ResizeObserver === "function" ? new ResizeObserver(correctRoom) : null;
-    if (observer2) for (const el of document.querySelectorAll(".bt-leftcol,[data-bt-center]")) observer2.observe(el);
+    if (observer2) {
+      if (leftColRef.current) observer2.observe(leftColRef.current);
+      const center = document.querySelector?.("[data-bt-center]");
+      if (center) observer2.observe(center);
+    }
     const timer3 = setTimeout(correctRoom, 500);
     return () => {
       observer2?.disconnect();
       clearTimeout(timer3);
     };
   }, [mode, shown, pushed, ourWidth, frameSnap.viewport]);
-  (0, import_react69.useEffect)(() => () => {
-    activeDrag.current?.cancel(false);
-    slideRef.current?.stop(true);
-    if (typeof document !== "undefined") {
-      chatRoom.setLeft(null);
-      chatRoom.setLeftInset(0);
+  (0, import_react69.useEffect)(() => {
+    const owner = roomOwner.current;
+    if (releasedRef.current && typeof document !== "undefined" && !chatRoom.isLeftTracked(owner)) {
+      releasedRef.current = false;
+      if (chatRoom.claimLeft(owner, { visible: modeRef.current !== "hidden", onRestore: restoreOwnRoom, isAlive: isOwnerAlive })) {
+        restoreOwnRoom();
+      }
     }
+    return () => {
+      releasedRef.current = true;
+      const ownsLeft = chatRoom.isLeftOwner(owner);
+      activeDrag.current?.cancel(false);
+      slideRef.current?.stop(ownsLeft);
+      if (typeof document !== "undefined") chatRoom.releaseLeft(owner);
+    };
   }, []);
   const startDrag = (event) => {
     if (event.button !== 0) return;
+    if (!chatRoom.isLeftOwner(roomOwner.current)) {
+      if (chatRoom.isLeftTracked(roomOwner.current) || !chatRoom.claimLeft(roomOwner.current, { visible: true, onRestore: restoreOwnRoom, isAlive: isOwnerAlive })) {
+        return;
+      }
+    }
     event.preventDefault();
     slideRef.current?.settle();
     activeDrag.current?.cancel(false);
@@ -84717,9 +85019,9 @@ function TeamSidebar(props) {
     const column = grip.parentElement;
     delete column.dataset.folding;
     grip.setPointerCapture?.(event.pointerId);
-    chatRoom.hold(true);
+    chatRoom.hold(true, roomOwner.current);
     const columns2 = chatRoom.columns();
-    for (const col of columns2) col.style.setProperty("transition", "none", "important");
+    for (const col of columns2) chatRoom.setColumnTransition(col, "none", roomOwner.current);
     const panes = [...document.querySelectorAll(".bt-pane")];
     let last = null;
     let liveLeft = mode;
@@ -84730,8 +85032,8 @@ function TeamSidebar(props) {
       column.style.setProperty("--bt-lc-w", `${width}px`);
       const occupied = at3.left === "open" ? width : RAIL_WIDTH;
       const push = Math.max(0, occupied - collapsedWidthRef.current);
-      for (const col of columns2) chatRoom.setColumnLeft(col, push);
-      for (const pane of panes) pane.style.left = `${occupied}px`;
+      for (const col of columns2) chatRoom.setColumnLeft(col, push, roomOwner.current);
+      for (const pane of panes) chatRoom.setPaneLeft(pane, occupied, roomOwner.current);
     };
     let springUntil = 0;
     const springOff = () => {
@@ -84741,11 +85043,11 @@ function TeamSidebar(props) {
       }
       springUntil = 0;
       delete column.dataset.folding;
-      for (const col of columns2) col.style.setProperty("transition", "none", "important");
+      for (const col of columns2) chatRoom.setColumnTransition(col, "none", roomOwner.current);
     };
     const springOn = () => {
       column.dataset.folding = "";
-      for (const col of columns2) col.style.setProperty("transition", `margin-left ${SPRING_SLIDE.duration}ms ${SPRING_SLIDE.easing}`, "important");
+      for (const col of columns2) chatRoom.setColumnTransition(col, `margin-left ${SPRING_SLIDE.duration}ms ${SPRING_SLIDE.easing}`, roomOwner.current);
       springUntil = performance.now() + SPRING_SLIDE.duration;
       if (springTimer.current) clearTimeout(springTimer.current);
       springTimer.current = setTimeout(springOff, SPRING_SLIDE.duration);
@@ -84784,16 +85086,18 @@ function TeamSidebar(props) {
           springTimer.current = 0;
         }
         if (activeDrag.current === dragState) activeDrag.current = null;
-        if (commitLanded && column.isConnected && !column.hasAttribute("data-leaving") && modeRef.current !== "hidden" && dragState.landedPushed !== null) {
-          chatRoom.setLeft(Math.max(0, dragState.landedPushed - collapsedWidthRef.current));
+        const ownsLeft = chatRoom.isLeftOwner(roomOwner.current);
+        if (commitLanded && ownsLeft && column.isConnected && !column.hasAttribute("data-leaving") && modeRef.current !== "hidden" && dragState.landedPushed !== null) {
+          chatRoom.setLeft(Math.max(0, dragState.landedPushed - collapsedWidthRef.current), roomOwner.current);
         }
         for (const col of columns2) {
-          chatRoom.setColumnLeft(col, null);
-          col.style.removeProperty("transition");
+          chatRoom.setColumnLeft(col, null, roomOwner.current);
         }
+        chatRoom.clearColumnTransitions(columns2, roomOwner.current);
+        chatRoom.finishPanes(roomOwner.current, { restore: !commitLanded });
         column.style.removeProperty("--bt-lc-w");
         delete column.dataset.folding;
-        chatRoom.hold(false);
+        chatRoom.hold(false, roomOwner.current);
       }
     };
     activeDrag.current = dragState;
@@ -84804,10 +85108,11 @@ function TeamSidebar(props) {
       grip.removeEventListener("pointermove", onMove);
       for (const name of ends) grip.removeEventListener(name, onEnd);
       setDrag(null);
-      if (last === null) {
+      if (last === null || !chatRoom.isLeftOwner(roomOwner.current)) {
         dragState.cancel(false);
         return;
       }
+      chatRoom.finishPanes(roomOwner.current, { restore: false });
       actions.setPanelYield?.(false);
       if (last.left === "rail") {
         actions.setLeftDrawer?.(false);
@@ -91192,7 +91497,7 @@ function CloudAccountPage({ roster, actions, Section: Section2, Row: Row4 }) {
 var import_react82 = require("react");
 init_i18n();
 var CATEGORIES = [["dev", "Developer"], ["docs", "Docs & files"], ["work", "Work"], ["design", "Design"], ["data", "Data"], ["commerce", "Commerce"], ["search", "Search"]];
-var FEATURED = ["github", "mail", "notion", "linear", "figma", "slack"];
+var FEATURED = ["github", "mail", "notion", "linear", "slack", "context7"];
 var PREVIEW = 6;
 var matches = (query, ...texts2) => query === "" || texts2.join(" ").toLowerCase().includes(query.toLowerCase());
 function useJustConnected(state) {
@@ -91217,6 +91522,7 @@ function tileStatus(app) {
     if (app.pending) return t("Waiting for sign-in…");
     return cliSetupText(app.cli?.setup) ?? t("Connecting…");
   }
+  if ((app.state === "off" || app.state === "needs-sign-in") && app.auth?.allowlist && !app.auth.client?.id) return t("Remote MCP unavailable");
   if (app.state === "needs-sign-in") return t("Sign in again");
   if (app.state === "needs-client") return t("This service needs an app client ID");
   if (app.state === "error") return t("Could not connect: {error}", { error: hostText(app.error ?? "") });
@@ -91238,7 +91544,7 @@ function AppTile({ app, actions, onOpen, showsSignIn, onSignIn, readOnly = false
   const connect = () => {
     if (readOnly) return void 0;
     const auth = app.auth ?? {};
-    if (app.id === "mail" || auth.kind === "key" || auth.kind === "oauth" && auth.token && !auth.client?.id) return onOpen();
+    if (app.id === "mail" || auth.kind === "key" || auth.kind === "oauth" && auth.allowlist && !auth.client?.id || auth.kind === "oauth" && auth.token && !auth.client?.id) return onOpen();
     if (auth.kind === "cli") {
       if (app.state === "off" || app.mode === "api" || app.mode === "oauth") return onOpen();
       onSignIn();
@@ -91257,14 +91563,16 @@ function AppTile({ app, actions, onOpen, showsSignIn, onSignIn, readOnly = false
   };
   const ready = app.state === "ready";
   const off = app.state === "off";
+  const allowlistBlocked = (off || app.state === "needs-sign-in") && Boolean(app.auth?.allowlist && !app.auth.client?.id);
   const installingCli = app.state === "connecting" && Boolean(app.cli?.setup) && !app.pending;
   const status = error ? hostText(error) : tileStatus(app);
   const canRetry = app.state === "error";
   const canCliSignIn = app.state === "needs-sign-in" && app.auth?.kind === "cli";
-  const label = busy ? t("Connecting…") : ready ? t("Connected") : off ? t("Connect") : installingCli ? t("Cancel") : canRetry ? t("Try again") : app.state === "needs-sign-in" ? t("Sign in again") : t("Open");
-  const actionDisabled = busy || readOnly && (off || canRetry || canCliSignIn || installingCli);
+  const label = busy ? t("Connecting…") : ready ? t("Connected") : allowlistBlocked ? t("Open") : off ? t("Connect") : installingCli ? t("Cancel") : canRetry ? t("Try again") : app.state === "needs-sign-in" ? t("Sign in again") : t("Open");
+  const actionDisabled = busy || readOnly && (off && !allowlistBlocked || canRetry || canCliSignIn || installingCli);
   const press = () => {
     if (actionDisabled) return void 0;
+    if (allowlistBlocked) return onOpen();
     if (off || canCliSignIn) return connect();
     if (installingCli) return void run2(actions.connectorCancel(app.id));
     if (canRetry) {
@@ -91428,7 +91736,13 @@ function ConnectorsPage({ roster, actions }) {
     return (0, import_react82.createElement)(
       Subview,
       { title: shown.name, onBack: back, rootRef },
-      (0, import_react82.createElement)("div", { className: "bt-set-card bt-connectors-card bt-app-detail" }, (0, import_react82.createElement)(ConnectorRow, { connector: shown, actions, readOnly, initialError: view.initialError ?? null })),
+      (0, import_react82.createElement)("div", { className: "bt-set-card bt-connectors-card bt-app-detail" }, (0, import_react82.createElement)(ConnectorRow, {
+        connector: shown,
+        actions,
+        readOnly,
+        initialError: view.initialError ?? null,
+        onUseLocal: ({ name, url }) => enterView({ kind: "custom", name, url })
+      })),
       shown.about && shown.state !== "off" ? (0, import_react82.createElement)("p", { className: "bt-app-about" }, t(shown.about)) : null
     );
   }
@@ -91449,12 +91763,21 @@ function ConnectorsPage({ roster, actions }) {
       )
     );
   }
-  if (view === "custom") {
+  if (view === "custom" || view?.kind === "custom") {
     return (0, import_react82.createElement)(
       Subview,
       { title: t("Other MCP server"), onBack: back, rootRef },
       banner,
-      (0, import_react82.createElement)("div", { className: "bt-set-card bt-connectors-card" }, (0, import_react82.createElement)(AddMenu, { actions, run: run2, initialKind: "url", onCancel: back, readOnly }))
+      (0, import_react82.createElement)("div", { className: "bt-set-card bt-connectors-card" }, (0, import_react82.createElement)(AddMenu, {
+        key: `${view?.name ?? ""}:${view?.url ?? ""}`,
+        actions,
+        run: run2,
+        initialKind: "url",
+        initialName: view?.name ?? "",
+        initialUrl: view?.url ?? "",
+        onCancel: back,
+        readOnly
+      }))
     );
   }
   const inCategory = (id) => apps.filter((app) => app.category === id);
@@ -107671,6 +107994,40 @@ function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, lea
 // src/shared/release-notes-generated.js
 var RELEASE_NOTES = [
   {
+    "version": "0.4.15",
+    "date": "2026-12-20",
+    "notes": {
+      "zh": {
+        "items": [
+          "飞书聊天现在支持直接发送文件附件",
+          "手机端支持新建 Bot 对话，安卓支持局域网直连配对",
+          "修复长文和大图加载时聊天界面跳动、出现空白间距的问题",
+          "修复偶发图片上传卡住、冷启动发送超时与会话打开空白问题",
+          "修复侧栏切换偶发错位，优化桌面端文字选中、拖拽与防误触体验",
+          "内置浏览器代理连接更稳定，微信网络报错提示更清晰完整",
+          "优化记忆去重与资料整理，减少团队记录中的无效干扰信息",
+          "预编译桌面端内置 Python 运行环境并加固文件完整性校验",
+          "Bot 详情菜单新增开始页入口，支持主 Bot 清理空白侧栏分组"
+        ],
+        "intro": "飞书支持发文件，多项卡顿、滚动跳动与连接稳定性修复。"
+      },
+      "en": {
+        "items": [
+          "Send file attachments directly in Feishu chats",
+          "Start a new chat with a Bot on mobile and pair Android over LAN",
+          "Fixed transcript scroll jumps and blank gaps on long Markdown and big images",
+          "Fixed stalled image uploads, cold send stalls, and blank session openings",
+          "Fixed sidebar layout offset glitches and tightened desktop selection and drag feel",
+          "Improved built-in browser proxy stability and preserved clear WeChat network errors",
+          "Improved memory deduplication and cleanup to reduce noisy team records",
+          "Precompiled the bundled Python runtime on desktop for faster, safer startup",
+          "Added a Start page entry in Bot details and empty sidebar section cleanup"
+        ],
+        "intro": "Feishu file sending, smoother scrolling, mobile new chats, and key stability fixes."
+      }
+    }
+  },
+  {
     "version": "0.4.14",
     "date": "2026-12-19",
     "notes": {
@@ -114353,7 +114710,7 @@ function stripMenuKeys({ canBrowse, canSide = true, canTerminal, canFiles }) {
   if (keys.length > 0 && tail.length > 0) keys.push("sep");
   return [...keys, ...tail];
 }
-function drawerMenuKeys({ bot, room: room2, canBrowse, canTerminal, canFiles }) {
+function drawerMenuKeys({ bot, room: room2, canBrowse, canTerminal, canFiles, canStart }) {
   const keys = [];
   if (bot === true && canBrowse === true) keys.push("browser");
   if (bot === true) keys.push("side");
@@ -114361,6 +114718,7 @@ function drawerMenuKeys({ bot, room: room2, canBrowse, canTerminal, canFiles }) 
   if (bot === true || room2 === true) {
     if (canTerminal === true) tail.push("terminal");
     if (canFiles === true) tail.push("files");
+    if (canStart === true) tail.push("start");
   }
   if (keys.length > 0 && tail.length > 0) keys.push("sep");
   return [...keys, ...tail];
@@ -119115,6 +119473,7 @@ var icon2 = (paths, strokeWidth = 1.5) => function BrowserIcon() {
 };
 var GlobeIcon2 = icon2(["M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14z", "M3 10h14", "M10 3c2 2.2 2.9 4.5 2.9 7S12 14.8 10 17c-2-2.2-2.9-4.5-2.9-7S8 5.2 10 3z"]);
 var PlusTabIcon = icon2(["M10 4.5v11M4.5 10h11"], 1.75);
+var PanelStartIcon = icon2(["M3.5 4.5h13v11h-13z", "M3.5 7.5h13", "M7 11h2m2 0h2"]);
 function Favicon({ src, className }) {
   const [failed, setFailed] = (0, import_react134.useState)(null);
   if (!src || failed === src) return (0, import_react134.createElement)("span", { className: `${className} bt-ptab-globe` }, (0, import_react134.createElement)(GlobeIcon2));
@@ -119214,6 +119573,8 @@ function menuItemFor(key, actions, subject) {
       return { key, icon: TerminalIcon, label: t("Terminal"), onPick: report(() => actions.newTerminal()) };
     case "files":
       return { key, icon: FolderIcon, label: t("Files"), onPick: report(() => actions.openFiles()) };
+    case "start":
+      return { key, icon: PanelStartIcon, label: t("Start page"), onPick: report(() => actions.openRightStart()) };
     default:
       return { sep: true };
   }
@@ -119736,7 +120097,8 @@ function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, extraMenu
     room: room2 !== void 0,
     canBrowse: bot !== void 0 && roster.browser === true && actions.openBrowser !== void 0,
     canTerminal: actions.canOpenTerminal?.() === true,
-    canFiles: actions.canOpenFiles?.() === true
+    canFiles: actions.canOpenFiles?.() === true,
+    canStart: actions.canOpenRightStart?.() === true
   }).map((key) => menuItemFor(key, actions, sessionId));
   const pluginMore = bot !== void 0 || room2 !== void 0 ? sideAppMenuItems(sessionId, actions, (id) => onSelectSideApp ? onSelectSideApp(id) : actions.setPanelView?.(id), extraMenuItems) : [];
   const more = pluginMore.length > 0 ? baseMore.length > 0 ? [...baseMore, { sep: true }, ...pluginMore] : pluginMore : baseMore;
@@ -123205,7 +123567,7 @@ function BotPanel({ pane, leaving, covered, room: room2, overlay, roster, action
     setSettling(false);
     chatRoom.hold(true);
     const columns2 = chatRoom.columns();
-    for (const column of columns2) column.style.setProperty("transition", "none", "important");
+    for (const column of columns2) chatRoom.setColumnTransition(column, "none");
     const onMove = (move) => {
       next = fitWidth(from.width + from.x - move.clientX, range);
       panel.style.width = `${next}px`;
@@ -123217,10 +123579,8 @@ function BotPanel({ pane, leaving, covered, room: room2, overlay, roster, action
       dragCleanup.current = null;
       grip.removeEventListener("pointermove", onMove);
       for (const name of ends) grip.removeEventListener(name, onEnd);
-      for (const column of columns2) {
-        column.style.removeProperty("margin-right");
-        column.style.removeProperty("transition");
-      }
+      for (const column of columns2) column.style.removeProperty("margin-right");
+      chatRoom.clearColumnTransitions(columns2);
       panel?.style.removeProperty("width");
     };
     const onEnd = (end) => {
@@ -126813,6 +127173,15 @@ ${rules.join("\n")}` : rules.join("\n");
         a.closePanel();
         try {
           callServiceMethod(ctx, "sidebarRight", "openTab", "files");
+        } catch (error) {
+          a.reportError(error, "right-sidebar");
+        }
+      },
+      canOpenRightStart: () => typeof readServiceMember(ctx, "sidebarRight", "openTab") === "function" && ctx.get("sidebarRightTabs")?.get("guide") !== void 0,
+      openRightStart: (a) => {
+        a.closePanel();
+        try {
+          callServiceMethod(ctx, "sidebarRight", "openTab", "guide");
         } catch (error) {
           a.reportError(error, "right-sidebar");
         }

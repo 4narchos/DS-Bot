@@ -1732,6 +1732,7 @@ export const FR = {
   "New browser tab": "Nouvel onglet de navigateur",
   "Terminal": "Terminal",
   "Files": "Fichiers",
+  "Start page": "Page de démarrage",
   "Close side chat": "Fermer la discussion parallèle",
   "Delete side chat": "Supprimer la discussion parallèle",
   "Ask without interrupting": "Poser une question sans interrompre",
@@ -2178,6 +2179,10 @@ export const FR = {
   "Some folders are not shown.": "Certains dossiers ne sont pas affichés.",
   "Waiting for sign-in…": "En attente de connexion…",
   "This service needs an app client ID": "Ce service nécessite un Client ID d’application",
+  "Remote MCP unavailable": "MCP distant indisponible",
+  "{name} remote MCP only allows approved clients.": "Le MCP distant de {name} n’autorise que les clients approuvés.",
+  "Use the desktop local MCP server instead:": "Utilisez plutôt le serveur MCP local de l’application de bureau :",
+  "Add local server": "Ajouter le serveur local",
   "Paste the address you land on": "Collez l’adresse de redirection",
   "Finish sign-in": "Terminer la connexion",
   "Open {host}": "Ouvrir {host}",
@@ -3895,6 +3900,7 @@ export const FR = {
   "Title": "Titre",
   "Owner": "Responsable",
   "Plugin": "Plugin",
+  "Reading session history timed out. Try again.": "Délai dépassé lors de la lecture de l’historique de session. Réessayez.",
 }
 
 export const HOST_ERRORS_FR = [

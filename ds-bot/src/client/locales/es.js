@@ -1758,6 +1758,7 @@ export const ES = {
   'New browser tab': 'Nueva pestaña del navegador',
   Terminal: 'Terminal',
   Files: 'Archivos',
+  'Start page': 'Página de inicio',
   'Close side chat': 'Cerrar chat lateral',
   'Delete side chat': 'Eliminar chat lateral',
   'Ask without interrupting': 'Preguntar sin interrumpir',
@@ -2209,6 +2210,10 @@ export const ES = {
   'Some folders are not shown.': 'Algunas carpetas no se muestran.',
   'Waiting for sign-in…': 'Esperando inicio de sesión…',
   'This service needs an app client ID': 'Este servicio necesita un Client ID de aplicación',
+  'Remote MCP unavailable': 'MCP remoto no disponible',
+  '{name} remote MCP only allows approved clients.': 'El servidor MCP remoto de {name} solo permite clientes aprobados.',
+  'Use the desktop local MCP server instead:': 'Usa en su lugar el servidor MCP local de escritorio:',
+  'Add local server': 'Añadir servidor local',
   'Paste the address you land on': 'Pega la dirección a la que llegues',
   'Finish sign-in': 'Finalizar inicio de sesión',
   'Open {host}': 'Abrir {host}',
@@ -3928,6 +3933,7 @@ export const ES = {
   "Title": "Título",
   "Owner": "Responsable",
   "Plugin": "Plugin",
+  "Reading session history timed out. Try again.": "Se agotó el tiempo al leer el historial de la sesión. Inténtalo de nuevo.",
 }
 
 export const HOST_ERRORS_ES = [

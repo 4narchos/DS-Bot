@@ -1758,6 +1758,7 @@ export const DE = {
   'New browser tab': 'Neuer Browser-Tab',
   Terminal: 'Terminal',
   Files: 'Dateien',
+  'Start page': 'Startseite',
   'Close side chat': 'Nebenchat schließen',
   'Delete side chat': 'Nebenchat löschen',
   'Ask without interrupting': 'Nebenbei fragen, ohne die laufende Arbeit zu unterbrechen',
@@ -2209,6 +2210,10 @@ export const DE = {
   'Some folders are not shown.': 'Einige Ordner werden nicht angezeigt.',
   'Waiting for sign-in…': 'Wartet auf Anmeldung…',
   'This service needs an app client ID': 'Dieser Dienst benötigt eine App-Client-ID',
+  'Remote MCP unavailable': 'Remote-MCP nicht verfügbar',
+  '{name} remote MCP only allows approved clients.': 'Der Remote-MCP-Server von {name} lässt nur freigegebene Clients zu.',
+  'Use the desktop local MCP server instead:': 'Verwende stattdessen den lokalen Desktop-MCP-Server:',
+  'Add local server': 'Lokalen Server hinzufügen',
   'Paste the address you land on': 'Zieladresse nach der Weiterleitung einfügen',
   'Finish sign-in': 'Anmeldung abschließen',
   'Open {host}': '{host} öffnen',
@@ -3928,6 +3933,7 @@ export const DE = {
   "Title": "Titel",
   "Owner": "Zuständig",
   "Plugin": "Plugin",
+  "Reading session history timed out. Try again.": "Zeitüberschreitung beim Lesen des Sitzungsverlaufs. Bitte erneut versuchen.",
 }
 
 export const HOST_ERRORS_DE = [

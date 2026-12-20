@@ -1758,6 +1758,7 @@ export const KO = {
   'New browser tab': '새 브라우저 탭',
   Terminal: '터미널',
   Files: '파일 트리',
+  'Start page': '시작 페이지',
   'Close side chat': '사이드 채팅 닫기',
   'Delete side chat': '사이드 채팅 삭제',
   'Ask without interrupting': '현재 작업을 방해하지 않고 질문하기',
@@ -2209,6 +2210,10 @@ export const KO = {
   'Some folders are not shown.': '일부 폴더가 표시되지 않았습니다.',
   'Waiting for sign-in…': '로그인 대기 중…',
   'This service needs an app client ID': '이 서비스는 앱 Client ID가 필요합니다',
+  'Remote MCP unavailable': '원격 MCP 사용 불가',
+  '{name} remote MCP only allows approved clients.': '{name} 원격 MCP는 승인된 클라이언트만 허용합니다.',
+  'Use the desktop local MCP server instead:': '대신 데스크톱 로컬 MCP 서버를 사용하세요:',
+  'Add local server': '로컬 서버 추가',
   'Paste the address you land on': '리디렉션된 주소 붙여넣기',
   'Finish sign-in': '로그인 완료',
   'Open {host}': '{host} 열기',
@@ -3928,6 +3933,7 @@ export const KO = {
   "Title": "제목",
   "Owner": "담당자",
   "Plugin": "플러그인",
+  "Reading session history timed out. Try again.": "세션 기록을 읽는 중 시간이 초과되었습니다. 다시 시도해 주세요.",
 }
 
 export const HOST_ERRORS_KO = [
