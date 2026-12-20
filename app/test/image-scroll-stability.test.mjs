@@ -2236,17 +2236,48 @@ test('WorkspaceImage onError drops its own cache ref immediately so deferred doe
       mDRev1.unmount()
       mDRev2.unmount()
 
-      // loadAttachmentImage must not repopulate previewImageCache if invalidated while in flight.
+      // loadAttachmentImage must not repopulate previewImageCache if invalidated while in flight,
+      // and a new non-fresh caller after invalidation starts a fresh request instead of awaiting the doomed promise.
       const attKey = 's-att-inv::::att9:p'
-      let resolveAtt
-      globalThis.__imgScrollCall = () => new Promise((resolve) => { resolveAtt = resolve })
-      const attPromise = loadAttachmentImage('s-att-inv', 'att9', { preview: true })
+      const attResolvers = []
+      globalThis.__imgScrollCall = () => new Promise((resolve) => { attResolvers.push(resolve) })
+      const attPromise1 = loadAttachmentImage('s-att-inv', 'att9', { preview: true })
       previewImageCache.invalidate(attKey)
-      resolveAtt({ mime: 'image/png', data: dataPng })
-      const attUrl = await attPromise
-      assert.equal(attUrl, null, 'in-flight loadAttachmentImage returns null after invalidation')
-      assert.equal(previewImageCache.has(attKey), false, 'in-flight loadAttachmentImage does not repopulate cache')
-      assert.equal(previewImageCache.isInvalidated(attKey), true, 'in-flight loadAttachmentImage preserves tombstone')
+      const attPromise2 = loadAttachmentImage('s-att-inv', 'att9', { preview: true })
+      assert.equal(attResolvers.length, 2, 'non-fresh caller after invalidation bypasses doomed in-flight promise')
+      attResolvers[0]({ mime: 'image/png', data: dataPng })
+      const attUrl1 = await attPromise1
+      assert.equal(attUrl1, null, 'doomed in-flight loadAttachmentImage returns null after invalidation')
+      assert.equal(previewImageCache.has(attKey), false, 'doomed in-flight loadAttachmentImage does not repopulate cache')
+      assert.equal(previewImageCache.isInvalidated(attKey), true, 'doomed in-flight loadAttachmentImage preserves tombstone')
+      attResolvers[1]({ mime: 'image/png', data: dataPng })
+      const attUrl2 = await attPromise2
+      assert.equal(attUrl2, `data:image/png;base64,${dataPng}`, 'post-invalidation caller succeeds cleanly')
+      assert.equal(previewImageCache.has(attKey), true, 'post-invalidation caller populates cache')
+
+      // Post-tombstone reload -> evict -> >2048 real pruning keeps invalidation watermark so a late
+      // reqGen=0 cold response still cannot resurrect the revoked key.
+      const wmKey = 'md-img:s-ws-wm::img/wm.png'
+      let resolveWmCold
+      globalThis.__imgScrollCall = () => new Promise((resolve) => { resolveWmCold = resolve })
+      const mWmCold = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-wm' } },
+        h(MarkdownImage, { src: 'img/wm.png', alt: 'wm' })))
+      await flush()
+      const wmGen = previewImageCache.invalidate(wmKey)
+      previewImageCache.set(wmKey, { url: urlB, bytes: urlB.length, isBlob: false, rev: 'wm-r2' })
+      previewImageCache.delete(wmKey)
+      for (let i = 0; i < 2060; i += 1) {
+        const k = `md-img:s-ws-wm-flood::${i}.png`
+        previewImageCache.set(k, { url: `blob:http://localhost/wm-flood-${i}`, bytes: 1, isBlob: false, rev: `w${i}` })
+        previewImageCache.delete(k)
+      }
+      assert.equal(previewImageCache.getInvalidatedGen(wmKey), wmGen, 'watermark survives real pruning after post-tombstone reload + eviction')
+      assert.ok(previewImageCache.getGen(wmKey) >= wmGen, 'getGen never regresses to 0 after watermarked key is pruned')
+      resolveWmCold({ mime: 'image/png', bytes: dataPng, rev: 'wm-old' })
+      await flush()
+      assert.equal(previewImageCache.has(wmKey), false, 'late reqGen=0 cold response cannot resurrect watermarked key after pruning')
+      assert.equal(mWmCold.host.querySelector('img'), null, 'late reqGen=0 cold response does not render')
+      mWmCold.unmount()
 
       const pfDelKey = 'delivered:s-del-pos-first:21:0'
       const pfDelHandlers = []

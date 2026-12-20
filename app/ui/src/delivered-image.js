@@ -86,6 +86,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
       setRelease(() => {})
       setLoadedState(nextKeyedUrl(cacheKey, null))
       setPendingLoad(false)
+      setZoomed(false)
     })
     const fresh = freshLoadRef.current
     freshLoadRef.current = false
@@ -182,6 +183,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
         if (cur === src || cur === null) imageSizeCache.delete(dimKey)
         failedUrlRef.current = src
         setLoadedState({ key: cacheKey, url: null })
+        setZoomed(false)
         const n = retryCountRef.current
         if (n < IMG_RETRY_DELAYS.length) {
           retryCountRef.current = n + 1
@@ -326,7 +328,14 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
         setZoomed(false)
       }
     }
-    const unsubInv = previewImageCache.subscribeInvalidation(cacheKey, clearLocal)
+    let observer
+    const onInvalidated = () => {
+      clearLocal()
+      alive = false
+      observer?.disconnect()
+      controller.abort()
+    }
+    const unsubInv = previewImageCache.subscribeInvalidation(cacheKey, onInvalidated)
     const syncToLive = () => {
       const live = previewImageCache.get(cacheKey)
       if (!live) return false
@@ -494,22 +503,23 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
         setSettled(true)
       })
     }
-    let observer
+    let intersectionObserver
     if (typeof IntersectionObserver === 'function') {
       const scrollRoot = typeof ref.current.closest === 'function' ? ref.current.closest('[data-bt-scroll]') : null
-      observer = new IntersectionObserver(entries => {
+      intersectionObserver = new IntersectionObserver(entries => {
         if (!entries.some(entry => entry.isIntersecting)) return
-        observer.disconnect()
+        intersectionObserver.disconnect()
         start()
       }, { root: scrollRoot, rootMargin: DELIVERED_IMAGE_ROOT_MARGIN })
-      observer.observe(ref.current)
+      observer = intersectionObserver
+      intersectionObserver.observe(ref.current)
     } else {
       start()
     }
     return () => {
       alive = false
       unsubInv()
-      observer?.disconnect()
+      intersectionObserver?.disconnect()
       controller.abort()
       setRelease(() => {})
     }

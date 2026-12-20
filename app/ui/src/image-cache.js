@@ -65,6 +65,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
   // Bounded per-key generation history survives eviction/delete so stale async completions
   // cannot roll back either live cache entries or revision-scoped dimension provenance.
   const keyGenerations = new Map()
+  const invalidationWatermarks = new Map()
   const deferredKeyCounts = new Map()
   const invalidationListeners = new Map()
   const MAX_KEY_GEN_ENTRIES = 2048
@@ -213,8 +214,8 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
     get size() { return entries.size },
     has(key) { return entries.has(key) },
     peek(key) { return entries.get(key)?.url ?? null },
-    getGen(key) { return keyGenerations.get(key)?.gen ?? 0 },
-    getInvalidatedGen(key) { return keyGenerations.get(key)?.lastInvalidatedGen ?? 0 },
+    getGen(key) { return Math.max(keyGenerations.get(key)?.gen ?? 0, invalidationWatermarks.get(key) ?? 0) },
+    getInvalidatedGen(key) { return invalidationWatermarks.get(key) ?? 0 },
     peekGen(key, url = null) {
       const entry = entries.get(key)
       if (url !== null) {
@@ -338,6 +339,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
         tombstoneCount += 1
       }
       keyGenerations.set(key, { gen, fp: null, rev: null, lastInvalidatedGen: gen })
+      invalidationWatermarks.set(key, gen)
       pruneKeyGenerations(key)
       const listeners = invalidationListeners.get(key)
       if (listeners && listeners.size > 0) {
@@ -349,6 +351,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       const stale = [...entries.values()]
       entries.clear()
       keyGenerations.clear()
+      invalidationWatermarks.clear()
       tombstoneCount = 0
       totalBytes = 0
       for (const entry of stale) retire(entry)
