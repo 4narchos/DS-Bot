@@ -116,6 +116,7 @@ function resetAppWorkDirs() {
 }
 resetAppWorkDirs()
 const children = []
+const detachedChildren = new Set()
 
 function stopChild(child, signal = 'SIGTERM') {
   if (child === undefined || child === null || child.exitCode !== null || child.signalCode !== null) return
@@ -150,7 +151,38 @@ function isProcessGroupAlive(pid) {
 }
 
 function stopChildren() {
-  for (const child of children) stopChild(child)
+  for (const child of children) {
+    if (child === undefined || child === null) continue
+    if (child.exitCode === null && child.signalCode === null) {
+      stopChild(child)
+    }
+    if (
+      process.platform !== 'win32'
+      && detachedChildren.has(child)
+      && (child.exitCode !== null || child.signalCode !== null)
+      && isProcessGroupAlive(child.pid)
+    ) {
+      try { process.kill(-child.pid, 'SIGTERM') } catch {}
+    }
+  }
+}
+
+async function drainProcessGroup(pid, graceMs = 2000, pollMs = 100) {
+  if (process.platform === 'win32' || !isProcessGroupAlive(pid)) return
+  try { process.kill(-pid, 'SIGTERM') } catch {}
+  const drainDeadline = Date.now() + graceMs
+  while (Date.now() < drainDeadline && isProcessGroupAlive(pid)) await sleep(pollMs)
+  if (isProcessGroupAlive(pid)) {
+    try { process.kill(-pid, 'SIGKILL') } catch {}
+    await sleep(200)
+  }
+}
+
+async function drainDetachedGroups(graceMs = 2000, pollMs = 100) {
+  if (process.platform === 'win32') return
+  for (const child of detachedChildren) {
+    await drainProcessGroup(child?.pid, graceMs, pollMs)
+  }
 }
 
 // An app that hangs, for example behind its error box, must not hold up CI.
@@ -532,14 +564,28 @@ function createBindFailureWatcher() {
   }
 }
 
+const hasDebuggerUrl = target => typeof target?.webSocketDebuggerUrl === 'string' && target.webSocketDebuggerUrl.trim() !== ''
+
 async function appPage(port, deadline, main = false, signal = undefined) {
   while (Date.now() < deadline) {
     if (signal?.aborted) throw signal.reason ?? new Error('aborted waiting for the app window')
     try {
       const targets = await (await fetch(`http://127.0.0.1:${String(port)}/json/list`, { signal })).json()
-      const page = targets.find(target => main ? target.type === 'node' : target.type === 'page' && /^http:\/\/127\.0\.0\.1:\d+\//u.test(target.url))
-      if (page) return page
-    } catch {
+      if (Array.isArray(targets)) {
+        if (main) {
+          const nodeTargets = targets.filter(target => target?.type === 'node')
+          const page = nodeTargets.find(hasDebuggerUrl)
+          if (page) return page
+          if (nodeTargets.length > 0) {
+            throw createCollisionError('main inspector target is already attached by another client')
+          }
+        } else {
+          const page = targets.find(target => target?.type === 'page' && typeof target.url === 'string' && /^http:\/\/127\.0\.0\.1:\d+\//u.test(target.url) && hasDebuggerUrl(target))
+          if (page) return page
+        }
+      }
+    } catch (error) {
+      if (error?.retryableCollision === true) throw error
       if (signal?.aborted) throw signal.reason ?? new Error('aborted waiting for the app window')
       // The debugging port is not listening yet.
     }
@@ -643,6 +689,37 @@ function createCollisionError(message) {
   const error = new Error(message)
   error.retryableCollision = true
   return error
+}
+
+async function classifyEarlyMainAttachError({
+  error,
+  getBindFailure,
+  bindFailurePromise,
+  closedPromise,
+  isChildAlive,
+  isChildClosed = () => !isChildAlive(),
+  graceMs = 1_500,
+}) {
+  if (error?.retryableCollision === true) return error
+  const existingBindFailure = getBindFailure?.() ?? null
+  if (existingBindFailure !== null) return createCollisionError(`debug port bind failed: ${existingBindFailure}`)
+  if (!isChildClosed()) {
+    let timer = null
+    try {
+      await Promise.race([
+        bindFailurePromise,
+        closedPromise,
+        new Promise((done) => { timer = setTimeout(done, graceMs) }),
+      ])
+    } finally {
+      if (timer !== null) clearTimeout(timer)
+    }
+  }
+  const lateBindFailure = getBindFailure?.() ?? null
+  if (lateBindFailure !== null) return createCollisionError(`debug port bind failed: ${lateBindFailure}`)
+  if (!isChildAlive()) return error
+  const detail = error instanceof Error ? error.message : (error?.message ?? error?.type ?? String(error))
+  return createCollisionError(`main inspector attach failed while app is running: ${detail}`)
 }
 
 function originOf(url) {
@@ -1058,20 +1135,38 @@ try {
     app.once('error', (error) => {
       if (!verified && !attachAbort.signal.aborted) attachAbort.abort(error)
     })
-    app.once('close', (code, signal) => {
-      if (!verified && !attachAbort.signal.aborted) {
-        attachAbort.abort(new Error(`the app exited before attaching (code ${String(code)}, signal ${String(signal)})`))
-      }
+    let appClosed = false
+    const closed = new Promise((done) => {
+      app.once('close', (code, signal) => {
+        appClosed = true
+        done({ code, signal })
+        if (!verified && !attachAbort.signal.aborted) {
+          attachAbort.abort(new Error(`the app exited before attaching (code ${String(code)}, signal ${String(signal)})`))
+        }
+      })
     })
     children.push(app)
+    if (process.platform !== 'win32') detachedChildren.add(app)
     exited = new Promise((done) => { app.once('exit', (code, signal) => { done({ code, signal }) }) })
     try {
       const launchDeadline = Date.now() + 120_000
       const mainTarget = await appPage(mainPort, launchDeadline, true, attachAbort.signal)
-      main = devtools(mainTarget.webSocketDebuggerUrl, attemptProblems)
-      main.opened.catch(() => {})
-      await Promise.race([main.opened, attachError])
-      const remotePid = await Promise.race([evaluateInspectorPid(main), attachError])
+      let remotePid
+      try {
+        main = devtools(mainTarget.webSocketDebuggerUrl, attemptProblems)
+        main.opened.catch(() => {})
+        await Promise.race([main.opened, attachError])
+        remotePid = await Promise.race([evaluateInspectorPid(main), attachError])
+      } catch (error) {
+        throw await classifyEarlyMainAttachError({
+          error,
+          getBindFailure: () => retryReason ?? bindWatcher.matched(),
+          bindFailurePromise: bindWatcher.promise,
+          closedPromise: closed,
+          isChildAlive: () => app.exitCode === null && app.signalCode === null,
+          isChildClosed: () => appClosed,
+        })
+      }
       const earlyBindFailure = retryReason ?? bindWatcher.matched()
       if (earlyBindFailure !== null) throw createCollisionError(`debug port bind failed: ${earlyBindFailure}`)
       if (!Number.isInteger(app.pid) || app.pid <= 0) {
@@ -1112,15 +1207,7 @@ try {
         stopChild(app, 'SIGKILL')
         await Promise.race([exited, sleep(2000)])
       }
-      if (process.platform !== 'win32' && isProcessGroupAlive(app.pid)) {
-        try { process.kill(-app.pid, 'SIGTERM') } catch {}
-        const drainDeadline = Date.now() + 2000
-        while (Date.now() < drainDeadline && isProcessGroupAlive(app.pid)) await sleep(100)
-        if (isProcessGroupAlive(app.pid)) {
-          try { process.kill(-app.pid, 'SIGKILL') } catch {}
-          await sleep(200)
-        }
-      }
+      await drainProcessGroup(app.pid)
       resetAppWorkDirs()
     }
   }
@@ -1171,6 +1258,7 @@ try {
     detached: process.platform !== 'win32',
   })
   children.push(second)
+  if (process.platform !== 'win32') detachedChildren.add(second)
   const secondExit = await Promise.race([new Promise((done) => { second.once('exit', (code) => { done(code) }) }), sleep(30_000).then(() => undefined)])
   if (secondExit === undefined) throw new Error('the second copy of the app did not end')
   if (app.exitCode !== null) throw new Error('the app ended when it was started again')
@@ -1201,5 +1289,6 @@ try {
 }
 stopChildren()
 await sleep(500)
+await drainDetachedGroups()
 rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 })
 process.exit(failed ? 1 : 0)

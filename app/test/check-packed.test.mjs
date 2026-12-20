@@ -818,6 +818,117 @@ test('freePorts holds probe sockets simultaneously so debug ports never self-col
   assert.ok(Date.now() - startedAt < 5000, 'appPage must abort immediately rather than polling until deadline')
 })
 
+test('appPage requires non-empty webSocketDebuggerUrl and classifies already-attached foreign main inspectors as retryable collisions', async () => {
+  const portHelpersSource = source.slice(
+    source.indexOf('async function freePorts('),
+    source.indexOf('\n// The Host goes on'),
+  )
+  const collisionSource = source.slice(
+    source.indexOf('function createCollisionError('),
+    source.indexOf('\nfunction originOf('),
+  )
+  const makeAppPage = (fetchImpl) => runInNewContext(
+    `${portHelpersSource}\n${collisionSource}\n({ appPage, classifyEarlyMainAttachError })`,
+    { createServer, fetch: fetchImpl, sleep: async () => {}, Date, setTimeout, clearTimeout },
+  )
+
+  // 1. Foreign already-attached Node inspector omits webSocketDebuggerUrl -> immediate retryable collision.
+  const missingWsStart = Date.now()
+  const { appPage: missingWsPage } = makeAppPage(async () => ({
+    json: async () => [{ type: 'node', id: 'foreign-1', title: 'other process' }],
+  }))
+  await assert.rejects(
+    () => missingWsPage(42481, Date.now() + 120_000, true),
+    err => err?.retryableCollision === true && /already attached/u.test(err.message),
+  )
+  assert.ok(Date.now() - missingWsStart < 1000, 'missing main webSocketDebuggerUrl must fail immediately without polling until deadline')
+
+  // 2. Whitespace-only webSocketDebuggerUrl on main target is also treated as a retryable collision.
+  const { appPage: blankWsPage } = makeAppPage(async () => ({
+    json: async () => [{ type: 'node', webSocketDebuggerUrl: '   ' }],
+  }))
+  await assert.rejects(
+    () => blankWsPage(42482, Date.now() + 120_000, true),
+    err => err?.retryableCollision === true && /already attached/u.test(err.message),
+  )
+
+  // 3. Healthy main target with non-empty webSocketDebuggerUrl is returned even if another node target lacks it.
+  const { appPage: validMainPage } = makeAppPage(async () => ({
+    json: async () => [
+      { type: 'node', id: 'busy' },
+      { type: 'node', id: 'ours', webSocketDebuggerUrl: 'ws://127.0.0.1:42483/abc' },
+    ],
+  }))
+  const mainTarget = await validMainPage(42483, Date.now() + 5_000, true)
+  assert.equal(mainTarget.webSocketDebuggerUrl, 'ws://127.0.0.1:42483/abc')
+
+  // 4. Renderer target lookup ignores non-array JSON and page targets without webSocketDebuggerUrl.
+  let polls = 0
+  const { appPage: rendererPage } = makeAppPage(async () => {
+    polls += 1
+    if (polls === 1) return { json: async () => ({ error: 'not-a-list' }) }
+    if (polls === 2) return { json: async () => [{ type: 'page', url: 'http://127.0.0.1:45555/' }] }
+    return {
+      json: async () => [
+        { type: 'page', url: 'http://127.0.0.1:45555/', webSocketDebuggerUrl: '' },
+        { type: 'page', url: 'http://127.0.0.1:45555/app', webSocketDebuggerUrl: 'ws://127.0.0.1:42484/devtools/page/1' },
+      ],
+    }
+  })
+  const pageTarget = await rendererPage(42484, Date.now() + 5_000, false)
+  assert.equal(polls, 3)
+  assert.equal(pageTarget.webSocketDebuggerUrl, 'ws://127.0.0.1:42484/devtools/page/1')
+
+  // 5. classifyEarlyMainAttachError waits briefly for late stderr bind failures and distinguishes crashes from live foreign endpoints.
+  const { classifyEarlyMainAttachError } = makeAppPage(async () => { throw new Error('unused') })
+
+  let lateBind = null
+  let resolveBind
+  const lateBindPromise = new Promise((done) => { resolveBind = done })
+  setTimeout(() => {
+    lateBind = 'Starting inspector on 127.0.0.1:42481 failed: address already in use'
+    resolveBind(lateBind)
+  }, 15)
+  const lateClassified = await classifyEarlyMainAttachError({
+    error: { type: 'error' },
+    getBindFailure: () => lateBind,
+    bindFailurePromise: lateBindPromise,
+    closedPromise: new Promise(() => {}),
+    isChildAlive: () => true,
+    isChildClosed: () => false,
+    graceMs: 500,
+  })
+  assert.equal(lateClassified.retryableCollision, true)
+  assert.match(lateClassified.message, /Starting inspector on 127\.0\.0\.1:42481 failed: address already in use/u)
+
+  const crashError = new Error('socket closed on crash')
+  const crashClassified = await classifyEarlyMainAttachError({
+    error: crashError,
+    getBindFailure: () => null,
+    bindFailurePromise: new Promise(() => {}),
+    closedPromise: Promise.resolve({ code: 1, signal: null }),
+    isChildAlive: () => false,
+    isChildClosed: () => true,
+    graceMs: 500,
+  })
+  assert.equal(crashClassified, crashError)
+
+  const liveForeignClassified = await classifyEarlyMainAttachError({
+    error: { type: 'error', message: 'unexpected ws rejection' },
+    getBindFailure: () => null,
+    bindFailurePromise: new Promise(() => {}),
+    closedPromise: new Promise(() => {}),
+    isChildAlive: () => true,
+    isChildClosed: () => false,
+    graceMs: 20,
+  })
+  assert.equal(liveForeignClassified.retryableCollision, true)
+  assert.match(liveForeignClassified.message, /unexpected ws rejection/u)
+
+  // Source contract: early main.opened / evaluateInspectorPid errors route through classifyEarlyMainAttachError.
+  assert.match(source, /classifyEarlyMainAttachError\(/u)
+})
+
 test('verifyEndpointOwnership rejects foreign inspector PID, foreign/missing host-port, unmatched windows, and late stderr bind failures', async (t) => {
   const ownershipSource = source.slice(
     source.indexOf('function devtools('),
@@ -1152,4 +1263,100 @@ test('stopChild signals the POSIX process group first with ESRCH fallback, prese
   assert.equal(detachedMatches.length, 2)
   assert.match(source, /stopChild\(app,\s*'SIGKILL'\)/u)
   assert.doesNotMatch(source, /app\.kill\('SIGKILL'\)/u)
+})
+
+test('stopChildren and drainDetachedGroups clean up surviving POSIX process groups even after app exits', async () => {
+  const stopAllSource = source.slice(
+    source.indexOf('function stopChild('),
+    source.indexOf('\n// An app that hangs'),
+  )
+  const loadCleanup = ({ platform, killImpl, spawnSyncImpl, children = [], detached = [], sleepImpl = async () => {}, dateImpl = Date }) => {
+    const detachedChildren = new Set(detached)
+    return runInNewContext(
+      `${stopAllSource}\n({ stopChildren, drainProcessGroup, drainDetachedGroups })`,
+      {
+        process: { platform, kill: killImpl },
+        spawnSync: spawnSyncImpl,
+        children,
+        detachedChildren,
+        sleep: sleepImpl,
+        Date: dateImpl,
+      },
+    )
+  }
+
+  // 1. POSIX: exited detached app with surviving helper process group still gets SIGTERM.
+  const exitedDetachedAlive = { pid: 8101, exitCode: 1, signalCode: null, kill() {} }
+  const exitedDetachedDead = { pid: 8102, exitCode: 0, signalCode: null, kill() {} }
+  const exitedNonDetached = { pid: 8103, exitCode: 0, signalCode: null, kill() {} }
+  const runningDetached = { pid: 8104, exitCode: null, signalCode: null, kill() {} }
+  const liveGroups = new Set([8101, 8104])
+  const signals = []
+  const posixCleanup = loadCleanup({
+    platform: 'linux',
+    children: [exitedDetachedAlive, exitedDetachedDead, exitedNonDetached, runningDetached],
+    detached: [exitedDetachedAlive, exitedDetachedDead, runningDetached],
+    killImpl: (pid, sig) => {
+      signals.push([pid, sig])
+      if (sig === 0 && !liveGroups.has(-pid)) {
+        const err = new Error('no such process')
+        err.code = 'ESRCH'
+        throw err
+      }
+    },
+    spawnSyncImpl: () => { throw new Error('taskkill must not run on POSIX') },
+  })
+  posixCleanup.stopChildren()
+  assert.deepEqual(signals, [
+    [-8101, 0],
+    [-8101, 'SIGTERM'],
+    [-8102, 0],
+    [-8104, 'SIGTERM'],
+  ])
+
+  // 2. drainDetachedGroups escalates surviving process groups from SIGTERM to SIGKILL.
+  let probeCount = 0
+  let now = 0
+  const drainSignals = []
+  const posixDrain = loadCleanup({
+    platform: 'darwin',
+    detached: [exitedDetachedAlive],
+    killImpl: (pid, sig) => {
+      drainSignals.push([pid, sig])
+      if (sig === 0) {
+        probeCount += 1
+        if (probeCount > 4) {
+          const err = new Error('no such process')
+          err.code = 'ESRCH'
+          throw err
+        }
+      }
+    },
+    spawnSyncImpl: () => { throw new Error('taskkill must not run on POSIX') },
+    sleepImpl: async (ms) => { now += ms },
+    dateImpl: { now: () => now },
+  })
+  await posixDrain.drainDetachedGroups(200, 100)
+  assert.ok(drainSignals.some(([pid, sig]) => pid === -8101 && sig === 'SIGTERM'))
+  assert.ok(drainSignals.some(([pid, sig]) => pid === -8101 && sig === 'SIGKILL'))
+
+  // 3. Windows skips POSIX process-group cleanup for exited children.
+  let winTouched = false
+  const winCleanup = loadCleanup({
+    platform: 'win32',
+    children: [exitedDetachedAlive],
+    detached: [exitedDetachedAlive],
+    killImpl: () => { winTouched = true },
+    spawnSyncImpl: () => { winTouched = true },
+  })
+  winCleanup.stopChildren()
+  await winCleanup.drainDetachedGroups()
+  assert.equal(winTouched, false)
+
+  // Source contract: both detached app spawns are tracked and drained before rmSync(work).
+  assert.match(source, /detachedChildren\.add\(app\)/u)
+  assert.match(source, /detachedChildren\.add\(second\)/u)
+  const drainCallIdx = source.indexOf('await drainDetachedGroups()')
+  const rmWorkIdx = source.lastIndexOf('rmSync(work,')
+  assert.ok(drainCallIdx > 0 && rmWorkIdx > drainCallIdx)
 })
