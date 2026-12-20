@@ -708,3 +708,52 @@ test('real DSH ReactLoopAgent: step/end clears unpaired PTC sub-calls so STEER_C
 
   assert.deepEqual(committedUserTexts(rig.agent), ['STEP_ONE', 'CUT_STEP_TWO'])
 })
+
+test('real DSH ReactLoopAgent: sendUser(mode=steer) during hidden peer turn awaits ensureCapabilities({ visible: true })', async (t) => {
+  const rig = await createSteerLoopRig(t, { holdCallNumbers: new Set([1]) })
+  const origHidden = rig.rt.isHiddenBotWorkTurn
+  const origEnsure = rig.rt.ensureCapabilities
+  let hidden = true
+  let releaseCap
+  const capCalled = Promise.withResolvers()
+  const capArgs = []
+  rig.rt.isHiddenBotWorkTurn = () => hidden
+  rig.rt.ensureCapabilities = (sid, opts) => {
+    capArgs.push([sid, opts])
+    capCalled.resolve()
+    return new Promise(resolve => { releaseCap = resolve })
+  }
+  t.after(() => {
+    rig.rt.isHiddenBotWorkTurn = origHidden
+    rig.rt.ensureCapabilities = origEnsure
+  })
+
+  rig.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'DELEGATED_HIDDEN' }], source: { kind: 'user' } }))
+  await rig.callStarted.get(1).promise
+
+  let sendSettled = false
+  const sendPromise = rig.rt.sendUser({
+    sessionId: 'dm-a',
+    content: [{ type: 'text', text: 'QUEUED_USER_QUESTION' }],
+    requestId: 'req-hidden-steer-downgrade',
+    mode: 'steer',
+  }).then(res => { sendSettled = true; return res })
+
+  await capCalled.promise
+  await new Promise(r => setTimeout(r, 40))
+  assert.equal(sendSettled, false, 'sendUser downgraded to queue by hidden peer turn must await ensureCapabilities')
+  assert.deepEqual(capArgs, [['dm-a', { visible: true }]])
+
+  releaseCap()
+  const res = await sendPromise
+  assert.equal(res.sessionId, 'dm-a')
+  assert.equal(rig.agent.inbox.nextStep.length, 0, 'must degrade to queue rather than entering hidden delegation nextStep')
+  assert.equal(rig.agent.inbox.nextTurn.length, 1)
+
+  hidden = false
+  rig.callGates.get(1).resolve()
+  await rig.agent.whenIdle()
+  assert.equal(rig.seenPrompts.length, 2)
+  assert.deepEqual(rig.seenPrompts[0].users, ['DELEGATED_HIDDEN'])
+  assert.deepEqual(rig.seenPrompts[1].users, ['DELEGATED_HIDDEN', 'QUEUED_USER_QUESTION'])
+})

@@ -1925,3 +1925,97 @@ test('steer cut: Classic Agent session cuts running model turn on user steer whi
   assert.deepEqual(classicAgent.inbox.nextTurn.map(m => m.id), [steer.id])
   await stop()
 })
+
+test('shell shadow: owned Classic session detaches foreground shell on user steer before native timeout', async () => {
+  const classicId = 'classic-shell-1'
+  const strangerId = 'stranger-shell-1'
+  const taskId = 'task-shell-1'
+  const groupId = 'group-shell-1'
+  const { emit, stop, rt, agentMap } = await start({ services: { jobs: jobsService(jobId => ({
+    job: { id: jobId, status: 'running', output: {} },
+    chunks: [{ text: 'classic running' }],
+  })) } })
+  const makeShellAgent = (id) => {
+    const nextStep = []
+    const nextTurn = []
+    const listeners = new Map()
+    const a = {
+      id,
+      session: { id, header: { cwd: '/team' } },
+      status: 'running',
+      agentListeners: listeners,
+      ctx: {
+        tools: { register: () => () => {}, restrict: () => () => {} },
+        on: (event, fn) => {
+          const list = listeners.get(event) ?? []
+          list.push(fn)
+          listeners.set(event, list)
+          return () => {
+            const at = list.indexOf(fn)
+            if (at !== -1) list.splice(at, 1)
+          }
+        },
+        effect: execute => execute?.(),
+      },
+      followup: () => {},
+      inject: () => {},
+      send: (msg, target) => (target === 'next-turn' ? nextTurn : nextStep).push(msg),
+      cancel: () => {},
+      inbox: { nextStep, nextTurn, prepend: (t, m) => (t === 'next-turn' ? nextTurn : nextStep).unshift(m), append: (t, m) => (t === 'next-turn' ? nextTurn : nextStep).push(m), remove: () => false },
+    }
+    agentMap.set(id, a)
+    return a
+  }
+  rt.agentOf = id => (id === classicId || id === taskId || id === groupId ? 'agent-classic-1' : undefined)
+  rt.taskOwners.set(taskId, { botId: 'bot-1' })
+  rt.groupOwners.set(groupId, 'room-1')
+
+  // Unowned non-Bot and task-owned sessions must not install shell shadow.
+  const strangerAgent = makeShellAgent(strangerId)
+  assert.deepEqual(rt.shadowShells(strangerAgent), [])
+  assert.equal((strangerAgent.agentListeners.get('tools/execute') ?? []).length, 0)
+  const taskAgent = makeShellAgent(taskId)
+  assert.deepEqual(rt.shadowShells(taskAgent), [])
+  assert.equal((taskAgent.agentListeners.get('tools/execute') ?? []).length, 0)
+  // Group-owned session must fall through steerShellExecute even if shadowed.
+  const groupAgent = makeShellAgent(groupId)
+  rt.shadowShells(groupAgent)
+  const [groupWrapper] = groupAgent.agentListeners.get('tools/execute') ?? []
+  if (typeof groupWrapper === 'function') {
+    let groupFellThrough = false
+    await groupWrapper(
+      { ...execOf(groupAgent, 'c-group-1'), arguments: { command: 'sleep 30' } },
+      async () => { groupFellThrough = true; return { isError: false, value: { kind: 'foreground', output: 'native' } } },
+    )
+    assert.equal(groupFellThrough, true, 'group-owned session must fall through steerShellExecute')
+  }
+
+  // Owned Classic session installs shell shadow and detaches on mid-turn user steer.
+  const classicAgent = makeShellAgent(classicId)
+  const disposers = rt.shadowShells(classicAgent)
+  assert.equal(disposers.length, 1)
+  const [wrapper] = classicAgent.agentListeners.get('tools/execute') ?? []
+  assert.equal(typeof wrapper, 'function')
+
+  await emit(classicId, 'turn/start', { turn: 1 })
+  let fellThrough = false
+  const pending = wrapper(
+    { ...execOf(classicAgent, 'c-classic-1'), arguments: { command: 'sleep 30' } },
+    async () => { fellThrough = true; return { isError: false, value: { kind: 'foreground', output: 'native' } } },
+  )
+  await emit(classicId, 'job/registered', { jobId: 'j-classic-detach', toolCall: { callId: 'c-classic-1' } })
+  await new Promise(r => setTimeout(r, 180))
+  const steeredAt = Date.now()
+  const steer = userMessage('先回答我')
+  classicAgent.inbox.nextStep.push(steer)
+  await emit(classicId, 'agent/inbox/spliced', { target: 'next-step', inserted: [steer] })
+
+  const result = await pending
+  const detachMs = Date.now() - steeredAt
+  assert.equal(fellThrough, false, 'Classic shell call must run through steerShellExecute, not fall through')
+  assert.equal(result.isError, false)
+  assert.equal(result.value.kind, 'promoted')
+  assert.equal(result.value.jobId, 'j-classic-detach')
+  assert.ok(detachMs < 150, `expected immediate detach past grace for Classic session, waited ${detachMs}ms`)
+  await stop()
+})

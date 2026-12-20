@@ -3121,10 +3121,18 @@ export function install(rt) {
         blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: receipt.receiptId })
       }
     }
-    // When steering an already-running session, capabilities were prepared before
-    // the active turn began; do not stall mid-turn user input behind a slow MCP
-    // refresh/reconnect. Kick capability reconciliation in the background instead.
-    const liveRunningSteer = mode === 'steer' && ctx.get?.('agents')?.get?.(sessionId)?.status === 'running'
+    const isHiddenPeerTurnNow = () => {
+      const ownerBotId = rt.chatOwners.get(sessionId)
+      const liveEntry = ownerBotId !== undefined ? rt.live?.get(sessionId) : undefined
+      const activeInfo = liveEntry?.info ?? liveEntry?.pending ?? liveEntry?.claimed?.find(item => item?.silent !== true)
+      return ownerBotId !== undefined && rt.isHiddenBotWorkTurn?.(ownerBotId, activeInfo) === true
+    }
+    // When steering an already-running session (and not downgraded to 'queue' by a
+    // hidden peer turn), capabilities were prepared before the active turn began;
+    // do not stall mid-turn user input behind a slow MCP refresh/reconnect.
+    const liveRunningSteer = mode === 'steer'
+      && !isHiddenPeerTurnNow()
+      && ctx.get?.('agents')?.get?.(sessionId)?.status === 'running'
     if (liveRunningSteer) {
       void Promise.resolve(rt.ensureCapabilities(sessionId)).catch(() => {})
     } else {
@@ -3160,11 +3168,7 @@ export function install(rt) {
     const promptRequestId = burnedBefore?.burned === true ? randomUUID() : requestId
     // Never inject user `mode: 'steer'` into a running hidden peer delegation turn:
     // degrade cleanly to `'queue'` so foreground user input stays in the user's turn.
-    const ownerBotId = rt.chatOwners.get(sessionId)
-    const liveEntry = ownerBotId !== undefined ? rt.live?.get(sessionId) : undefined
-    const activeInfo = liveEntry?.info ?? liveEntry?.pending ?? liveEntry?.claimed?.find(item => item?.silent !== true)
-    const hiddenPeerTurn = ownerBotId !== undefined && rt.isHiddenBotWorkTurn?.(ownerBotId, activeInfo) === true
-    const promptMode = mode === 'steer' && !hiddenPeerTurn ? 'steer' : 'queue'
+    const promptMode = mode === 'steer' && !isHiddenPeerTurnNow() ? 'steer' : 'queue'
     // Linked clients choose their own idempotency key; it must not claim another channel's ID.
     const registerOwner = ownerComposer && !promptRequestId.startsWith('im:') && !promptRequestId.startsWith('api:')
     if (registerOwner) {

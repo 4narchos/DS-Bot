@@ -629,7 +629,7 @@ export function install(rt) {
     if (args === null || typeof args !== 'object' || Array.isArray(args)) return next()
     const sessionId = exec.agent?.id
     if (args.run_in_background === true || jobs === undefined || sessionId === undefined
-      || !privateOf(sessionId) || rt.taskOwners?.has(sessionId)) return next()
+      || !cuttableOf(sessionId) || rt.taskOwners?.has(sessionId)) return next()
     if (exec.signal?.aborted) return next()
 
     const callerTimeout = args.timeoutMs
@@ -678,11 +678,11 @@ export function install(rt) {
     // Defer while `createRuntime` is still installing host modules so `privacy`
     // and `secrets` always register their `tools/execute` wrappers before us.
     if (rt.installed === false) return []
-    if (agent === undefined || !rt.isBotSession(agent.session?.id)) return []
+    const id = agent?.session?.id ?? agent?.id
+    if (agent === undefined || (!rt.isBotSession(id) && !classicOf(id)) || (id !== undefined && rt.taskOwners?.has(id))) return []
     if (typeof agent.ctx?.on !== 'function') return []
     if (agent.ctx.fiber?.uid === null || agent.ctx.fiber?.disposed === true) return []
     if (ownedDisposers.has(agent)) return []
-    const id = agent.session?.id ?? agent.id
     if (id !== undefined && rt.isSessionDisposing?.(id) === true) return []
     const offExecute = agent.ctx.on('tools/execute', steerShellExecute)
     ownedDisposers.add(agent)
