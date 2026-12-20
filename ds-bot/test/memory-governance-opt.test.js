@@ -977,7 +977,7 @@ test('team tidy blocks laundering new repo noise via merge/about and no-op reche
 })
 
 test('teamCoreLinesAsync excludes expiring until entries, and first cross-provider skip persists profileAuditPending without starving regular tidy', async (t) => {
-  const today = new Date().toISOString().slice(0, 10)
+  const futureDay = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10)
   // 1. Expiring team core entry (with until) must NOT be passed into Bot tidy as authoritative dedup context,
   // while permanent team core entries (no until) ARE passed.
   const home1 = mkdtempSync(join(tmpdir(), 'ds-bot-mem-until-core-'))
@@ -988,7 +988,7 @@ test('teamCoreLinesAsync excludes expiring until entries, and first cross-provid
   writeFileSync(join(teamDir1, 'MEMORY.md'), [
     '# Team Memory',
     '- PERMANENT_TEAM_RULE_KEEP [id:tp01; added:2026-04-01]',
-    `- TEMPORARY_UNTIL_TEAM_RULE [id:tt01; added:2026-04-01; until:${today}]`,
+    `- TEMPORARY_UNTIL_TEAM_RULE [id:tt01; added:2026-04-01; until:${futureDay}]`,
     '',
   ].join('\n'))
   writeFileSync(join(b2Dir1, 'MEMORY.md'), [
@@ -999,7 +999,7 @@ test('teamCoreLinesAsync excludes expiring until entries, and first cross-provid
   const env1 = start({
     home: home1,
     replies: [JSON.stringify({ changes: [] })],
-    config: { memoryTidy: false, memoryTidyBackoffMs: 0 },
+    config: { memoryTidy: false, memoryTidyBackoffMs: 0, timeZone: 'UTC' },
   })
   t.after(() => env1.stop())
   await env1.call('state')
@@ -1343,19 +1343,24 @@ test('deep review hardening: orthogonal profileAttemptDay preserves drift/same-d
   const envDrift = start({
     home: homeDrift,
     replies: [JSON.stringify({ changes: [] })],
-    config: { memoryTidy: false, memoryTidyBackoffMs: 0 },
+    config: { memoryTidy: false, memoryTidyBackoffMs: 0, timeZone: 'UTC' },
   })
   t.after(() => envDrift.stop())
   envDrift.rt.desiredModel = async () => 'other/fast'
   await envDrift.call('state')
   await envDrift.rt.updateBot('b2', { role: 'New Role Drift' }, 'm1')
+  const utcDayBefore = new Date().toISOString().slice(0, 10)
   await envDrift.rt.tidyMemoryTick()
+  const utcDayAfter = new Date().toISOString().slice(0, 10)
   assert.equal(envDrift.requests.length, 0, '10-day-old pure cross-provider skip must not call LLM yet')
   const afterSkip = JSON.parse(readFileSync(join(b2Drift, 'tidied.json'), 'utf8'))
   assert.equal(afterSkip.time, dayTenAgo, 'pure cross-provider skip must preserve prior time (never starve 14d drift)')
   assert.equal(afterSkip.day, dayTenAgoStr, 'pure cross-provider skip must preserve prior regular day')
   assert.equal(afterSkip.profileAuditPending, true)
-  assert.equal(afterSkip.profileAttemptDay, new Date().toISOString().slice(0, 10))
+  assert.ok(
+    afterSkip.profileAttemptDay === utcDayBefore || afterSkip.profileAttemptDay === utcDayAfter,
+    `expected UTC profileAttemptDay (${utcDayBefore} or ${utcDayAfter}), got ${afterSkip.profileAttemptDay}`,
+  )
   // Now simulate 15 days elapsed since original time (still cross-provider): drift fallback MUST fire!
   const dayFifteenAgo = new Date(Date.now() - 15 * 86_400_000).toISOString()
   writeFileSync(join(b2Drift, 'tidied.json'), JSON.stringify({
@@ -1585,4 +1590,128 @@ test('deep review hardening: orthogonal profileAttemptDay preserves drift/same-d
   await until(() => envExtra.requests.length >= 1 && envExtra.rt.memoryReviews() === 0)
   const extraPrompt = envExtra.requests[0].messages?.[0]?.content?.[0]?.text ?? ''
   assert.doesNotMatch(extraPrompt, /MAIN_WORKDIR_RULE_MUST_NOT_LEAK_COLD_EXTRA/, 'cold DM review with extraDirs must omit bot.workDir AGENTS.md')
+})
+
+test('first low-entry profile edit survives restart before first tick, and concurrent in-place edit is never marked audited by bare ID', async (t) => {
+  // 1. Low-entry Bot (1 entry, no prior tidied.json/profileHash): updateBot persists
+  // profileAuditPending: true before returning, so a restart before the first tick still audits it.
+  const homeRestart = mkdtempSync(join(tmpdir(), 'ds-bot-mem-prof-restart-'))
+  t.after(() => rmSync(homeRestart, { recursive: true, force: true, maxRetries: 5 }))
+  const b2Restart = join(homeRestart, 'memory', 'bots', 'b2')
+  mkdirSync(b2Restart, { recursive: true })
+  writeFileSync(join(b2Restart, 'MEMORY.md'), [
+    '# Memory',
+    '- Old role rule for restart test. [id:rs01; added:2026-04-01]',
+    '',
+  ].join('\n'))
+  const envBefore = start({
+    home: homeRestart,
+    replies: [],
+    config: { memoryTidy: false, memoryTidyBackoffMs: 0, timeZone: 'UTC' },
+  })
+  await envBefore.call('state')
+  await envBefore.rt.updateBot('b2', { role: 'Persisted Restart Role' }, 'm1')
+  const persisted = JSON.parse(readFileSync(join(b2Restart, 'tidied.json'), 'utf8'))
+  assert.equal(persisted.profileAuditPending, true, 'updateBot must persist profileAuditPending for low-entry Bot')
+  assert.equal(persisted.profileAttemptDay, undefined)
+  // Simulate process restart (dispose without deleting home, then start fresh instance with empty profileDirty).
+  await envBefore.ctx.dispose()
+  const seedAfter = JSON.parse(readFileSync(join(homeRestart, 'state.json'), 'utf8'))
+  const envAfter = start({
+    home: homeRestart,
+    seed: seedAfter,
+    replies: [JSON.stringify({ changes: [] })],
+    config: { memoryTidy: false, memoryTidyBackoffMs: 0, timeZone: 'UTC' },
+  })
+  t.after(() => envAfter.stop())
+  await envAfter.call('state')
+  await envAfter.rt.tidyMemoryTick()
+  assert.equal(envAfter.requests.length, 1, 'restarted host must still audit single-entry Bot after first profile change')
+  assert.match(envAfter.requests[0].messages[0].content[0].text, /Persisted Restart Role/)
+  const afterRestartAudit = JSON.parse(readFileSync(join(b2Restart, 'tidied.json'), 'utf8'))
+  assert.equal(afterRestartAudit.profileAuditPending, undefined)
+  assert.ok(typeof afterRestartAudit.profileHash === 'string' && afterRestartAudit.profileHash.length > 0)
+
+  // 2. Concurrent in-place edit (same ID, new body) while profile audit LLM call is in flight:
+  // commit must NOT mark the modified text as audited or stamp profileHash; next pass audits the new text!
+  const homeRace = mkdtempSync(join(tmpdir(), 'ds-bot-mem-prof-race-'))
+  const b2Race = join(homeRace, 'memory', 'bots', 'b2')
+  mkdirSync(b2Race, { recursive: true })
+  writeFileSync(join(b2Race, 'MEMORY.md'), [
+    '# Memory',
+    '- ORIGINAL_BODY_V1 [id:rc01; added:2026-04-01]',
+    '',
+  ].join('\n'))
+  let raceCalls = 0
+  const envRace = start({
+    home: homeRace,
+    replies: async () => {
+      raceCalls += 1
+      if (raceCalls === 1) {
+        // Edit the same entry ID in place while the model is reading V1.
+        writeFileSync(join(b2Race, 'MEMORY.md'), [
+          '# Memory',
+          '- CONCURRENT_BODY_V2 [id:rc01; added:2026-04-01]',
+          '',
+        ].join('\n'))
+      }
+      return JSON.stringify({ changes: [] })
+    },
+    config: { memoryTidy: false, memoryTidyBackoffMs: 0, timeZone: 'UTC' },
+  })
+  t.after(() => envRace.stop())
+  await envRace.call('state')
+  await envRace.rt.updateBot('b2', { role: 'Race Audit Role' }, 'm1')
+  await envRace.rt.tidyMemoryTick()
+  assert.equal(envRace.requests.length, 1)
+  assert.match(envRace.requests[0].messages[0].content[0].text, /ORIGINAL_BODY_V1/)
+  const afterRace1 = JSON.parse(readFileSync(join(b2Race, 'tidied.json'), 'utf8'))
+  assert.equal(afterRace1.profileAuditPending, true, 'concurrently modified entry must keep profileAuditPending true')
+  assert.equal(afterRace1.profileHash, undefined, 'must not stamp profileHash before V2 body is audited')
+  assert.deepEqual(afterRace1.profileAuditSkip, undefined, 'modified entry must not be skipped on next pass')
+  // Next day pass sees CONCURRENT_BODY_V2 unchanged and completes the audit!
+  writeFileSync(join(b2Race, 'tidied.json'), JSON.stringify({ ...afterRace1, day: '2026-04-01', profileAttemptDay: '2026-04-01' }))
+  await envRace.rt.tidyMemoryTick()
+  assert.equal(envRace.requests.length, 2)
+  assert.match(envRace.requests[1].messages[0].content[0].text, /CONCURRENT_BODY_V2/)
+  const afterRace2 = JSON.parse(readFileSync(join(b2Race, 'tidied.json'), 'utf8'))
+  assert.equal(afterRace2.profileAuditPending, undefined)
+  assert.ok(typeof afterRace2.profileHash === 'string' && afterRace2.profileHash.length > 0)
+
+  // 3. Legacy bare-ID profileAuditSkip entries are ignored (never falsely skip entries).
+  const homeLegacy = mkdtempSync(join(tmpdir(), 'ds-bot-mem-legacy-skip-'))
+  const b2Legacy = join(homeLegacy, 'memory', 'bots', 'b2')
+  mkdirSync(b2Legacy, { recursive: true })
+  writeFileSync(join(b2Legacy, 'MEMORY.md'), [
+    '# Memory',
+    '- LEGACY_SKIP_ENTRY [id:lg01; added:2026-04-01]',
+    '',
+  ].join('\n'))
+  const envLegacy = start({
+    home: homeLegacy,
+    replies: [
+      JSON.stringify({ changes: [] }),
+      JSON.stringify({ changes: [] }),
+    ],
+    config: { memoryTidy: false, memoryTidyBackoffMs: 0, timeZone: 'UTC' },
+  })
+  t.after(() => envLegacy.stop())
+  await envLegacy.call('state')
+  await envLegacy.rt.updateBot('b2', { role: 'Legacy Skip Role' }, 'm1')
+  await envLegacy.rt.tidyMemoryTick()
+  assert.equal(envLegacy.requests.length, 1)
+  const doneLegacy = JSON.parse(readFileSync(join(b2Legacy, 'tidied.json'), 'utf8'))
+  assert.equal(doneLegacy.profileAuditPending, undefined)
+  // Now simulate a persisted bare-ID skip with matching target hash and verify it is re-audited.
+  writeFileSync(join(b2Legacy, 'tidied.json'), JSON.stringify({
+    day: '2026-04-01',
+    profileAuditPending: true,
+    profileAttemptDay: '2026-04-01',
+    profileAuditTarget: doneLegacy.profileHash,
+    profileAuditSkip: ['lg01'],
+  }))
+  envLegacy.requests.length = 0
+  await envLegacy.rt.tidyMemoryTick()
+  assert.equal(envLegacy.requests.length, 1, 'legacy bare-ID skip must not prevent auditing current entry content')
+  assert.match(envLegacy.requests[0].messages[0].content[0].text, /LEGACY_SKIP_ENTRY/)
 })

@@ -34,6 +34,7 @@ const PINNED_CONTEXT_MAX = 4_000
 const FAILURE_BACKOFF_MS = [15 * 60_000, 60 * 60_000, 4 * 60 * 60_000, 12 * 60 * 60_000]
 
 const sha256 = data => createHash('sha256').update(data).digest('hex')
+const entryAuditKey = entry => `${entryId(entry)}:${sha256(entry.file.lines[entry.line]).slice(0, 12)}`
 const isEmptyTopicLines = lines => lines.every(line => line.trim() === '' || HEADING.test(line) || /^>\s/.test(line))
 class StaleTidyError extends Error {}
 
@@ -73,10 +74,10 @@ async function readTailBytesAsync(path, offset) {
 }
 
 // Prioritizes MEMORY.md first, then largest topics whole so duplicates and contradictions
-// within the same topic stay visible together inside the pass budget. When `skipIds` is
+// within the same topic stay visible together inside the pass budget. When `skipKeys` is
 // supplied (multi-pass profile audits), unseen entries are prioritized first so omitted
-// entries are guaranteed to be inspected on subsequent passes.
-function selectTidyEntries(open, budget, skipIds) {
+// or modified entries are guaranteed to be inspected on subsequent passes.
+function selectTidyEntries(open, budget, skipKeys) {
   const bucket = (list) => {
     const main = []
     const byTopic = new Map()
@@ -95,8 +96,8 @@ function selectTidyEntries(open, budget, skipIds) {
     const orderedTopics = [...byTopic.values()].sort((a, b) => b.length - a.length)
     return [...main, ...orderedTopics.flat()]
   }
-  const ordered = skipIds && skipIds.size > 0
-    ? [...bucket(open.filter(entry => !skipIds.has(entryId(entry)))), ...bucket(open.filter(entry => skipIds.has(entryId(entry))))]
+  const ordered = skipKeys && skipKeys.size > 0
+    ? [...bucket(open.filter(entry => !skipKeys.has(entryAuditKey(entry)))), ...bucket(open.filter(entry => skipKeys.has(entryAuditKey(entry))))]
     : bucket(open)
   const selected = []
   let used = 0
@@ -237,12 +238,12 @@ export function installTidy(rt, memory) {
     const profileHash = job.scope.kind === 'bot' ? profileHashOf(job.keeper) : undefined
     const hadPendingProfile = job.scope.kind === 'bot' && profileDirty.has(key)
     const priorForSelection = job.scope.kind === 'bot' && profileChanged ? await doneOfAsync(job.scope) : undefined
-    const priorSkipIds = job.scope.kind === 'bot' && profileChanged
+    const priorSkipKeys = job.scope.kind === 'bot' && profileChanged
       && priorForSelection?.profileAuditTarget === profileHash
       && Array.isArray(priorForSelection?.profileAuditSkip)
-      ? new Set(priorForSelection.profileAuditSkip.filter(id => typeof id === 'string'))
+      ? new Set(priorForSelection.profileAuditSkip.filter(key => typeof key === 'string' && key.includes(':')))
       : undefined
-    const { selected, omitted } = selectTidyEntries(open, tidyBudget(job.keeper), priorSkipIds)
+    const { selected, omitted } = selectTidyEntries(open, tidyBudget(job.keeper), priorSkipKeys)
     let profileAudited = false
     let teamCoreSnapshot = ''
     let usedLlm = false
@@ -523,22 +524,25 @@ export function installTidy(rt, memory) {
     else if (main.content !== mainNow && main.lines.length > 0) touched.push({ file: MAIN, before: main.content, after: mainNow })
 
     const remainingOpen = offered.filter(entry => !isExpired(entry, day) && !removedIds.has(entryId(entry)))
-    const remainingOpenIds = new Set(remainingOpen.map(entryId))
+    const remainingOpenKeys = new Set(remainingOpen.map(entryAuditKey))
     const auditingProfile = job.scope.kind === 'bot' && (
       profileChanged
       || freshPrior?.profileAuditPending === true
       || (freshPrior?.profileHash !== undefined && freshPrior.profileHash !== profileHash)
     )
     const carrySkip = freshPrior?.profileAuditTarget === profileHash && Array.isArray(freshPrior?.profileAuditSkip)
-      ? freshPrior.profileAuditSkip.filter(id => typeof id === 'string')
+      ? freshPrior.profileAuditSkip.filter(skipKey => typeof skipKey === 'string' && skipKey.includes(':'))
       : []
     const nextSkipSet = new Set(carrySkip)
     if (auditingProfile && profileAudited && budget.left > 0) {
-      for (const entry of numbered) nextSkipSet.add(entryId(entry))
+      for (const entry of numbered) {
+        const live = unchanged(entry)
+        if (live !== undefined) nextSkipSet.add(entryAuditKey(live))
+      }
     }
-    const liveSkip = [...nextSkipSet].filter(id => remainingOpenIds.has(id)).slice(0, PROFILE_AUDIT_SKIP_MAX)
+    const liveSkip = [...nextSkipSet].filter(skipKey => remainingOpenKeys.has(skipKey)).slice(0, PROFILE_AUDIT_SKIP_MAX)
     const hitCap = touched.length > 0 && budget.left === 0 && remainingOpen.length > 0
-    const unseenRemain = remainingOpenIds.size <= PROFILE_AUDIT_SKIP_MAX && remainingOpen.some(entry => !nextSkipSet.has(entryId(entry)))
+    const unseenRemain = remainingOpenKeys.size <= PROFILE_AUDIT_SKIP_MAX && remainingOpen.some(entry => !nextSkipSet.has(entryAuditKey(entry)))
     const profilePassIncomplete = auditingProfile && profileAudited && (hitCap || (budget.left > 0 && unseenRemain))
     const profileAuditComplete = profileAudited && !profilePassIncomplete
     const stampedProfileHash = profileAuditComplete ? profileHash : freshPrior?.profileHash
@@ -563,7 +567,7 @@ export function installTidy(rt, memory) {
       ? []
       : auditingProfile && profileAudited
         ? liveSkip
-        : carrySkip.filter(id => remainingOpenIds.has(id)).slice(0, PROFILE_AUDIT_SKIP_MAX)
+        : carrySkip.filter(skipKey => remainingOpenKeys.has(skipKey)).slice(0, PROFILE_AUDIT_SKIP_MAX)
 
     // Keep regular tidy baseline time/day orthogonal from zero-LLM skips (pure
     // cross-provider profile skip or expired-only cleanup) so 14-day drift timers
@@ -785,13 +789,44 @@ export function installTidy(rt, memory) {
     }
   }
 
+  const persistProfilePending = (scope, key, epoch) => queued(async () => {
+    await recoverPending()
+    if (rt.readOnly() !== undefined) return
+    if ((profileVersion.get(key) ?? 0) !== epoch) return
+    const cur = rt.botOf(scope.botId)
+    if (cur === undefined) return
+    const freshPrior = await doneOfAsync(scope)
+    const { open } = await scopeEntryCountsAsync({ scope, keeper: cur }, today())
+    if (open === 0 && freshPrior?.profileAuditPending !== true) return
+    const assertFresh = () => {
+      if (rt.readOnly() !== undefined || (profileVersion.get(key) ?? 0) !== epoch || rt.botOf(scope.botId) === undefined) {
+        throw new StaleTidyError()
+      }
+    }
+    const {
+      profileAttemptDay: _oldProfileAttemptDay,
+      profileAuditTarget: _oldProfileAuditTarget,
+      profileAuditSkip: _oldProfileAuditSkip,
+      ...priorBase
+    } = freshPrior ?? {}
+    try {
+      await writeText(statePath(scope), JSON.stringify({ ...priorBase, profileAuditPending: true }), assertFresh)
+    } catch (error) {
+      if (error instanceof StaleTidyError) return
+      throw error
+    }
+  })
+
   const offBotUpdate = rt.onBotUpdate?.(({ bot, prev }) => {
     if (!bot) return
-    const key = scopeKey(ownScope(bot.id))
+    const scope = ownScope(bot.id)
+    const key = scopeKey(scope)
     if (bot.role !== prev?.role || bot.instructions !== prev?.instructions || bot.workDir !== prev?.workDir) {
       failures.delete(key)
-      profileVersion.set(key, (profileVersion.get(key) ?? 0) + 1)
+      const epoch = (profileVersion.get(key) ?? 0) + 1
+      profileVersion.set(key, epoch)
       profileDirty.add(key)
+      return persistProfilePending(scope, key, epoch)
     }
   })
 

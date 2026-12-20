@@ -566,11 +566,12 @@ export function install(rt) {
   const botDeleteHooks = []
   const botUpdateHooks = []
   const roomDeleteHooks = []
-  const notifyBotUpdate = (bot, prev) => {
-    for (const entry of [...botUpdateHooks]) {
-      void Promise.resolve().then(() => entry.hook({ bot, prev }))
+  const notifyBotUpdate = async (bot, prev) => {
+    await Promise.allSettled([...botUpdateHooks].map(entry => (
+      Promise.resolve()
+        .then(() => entry.hook({ bot, prev }))
         .catch(error => rt.warn('ds-bot: onBotUpdate hook failed for %s: %s', bot?.name ?? bot?.id, error?.message ?? error))
-    }
+    )))
   }
   const liveBot = id => (deleting.has(id) ? undefined : rt.botOf(id))
   const isHeld = (kind, name) => held[kind].has(normalize(name))
@@ -1117,7 +1118,7 @@ export function install(rt) {
     await rt.save()
     if (permissionRestarts !== undefined) await permissionRestarts
     if (bot.name !== nameBefore || bot.role !== roleBefore || bot.instructions !== instructionsBefore || bot.workDir !== workDirBefore) {
-      notifyBotUpdate(bot, { name: nameBefore, role: roleBefore, instructions: instructionsBefore, workDir: workDirBefore, hidden: bot.hidden === true })
+      await notifyBotUpdate(bot, { name: nameBefore, role: roleBefore, instructions: instructionsBefore, workDir: workDirBefore, hidden: bot.hidden === true })
     }
     for (const room of renamedRooms) await retitleRoom(room)
     // The system prompt reads the live profile every turn, but a Session with
