@@ -418,7 +418,16 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       if (!knownVersion) return
       void fetchPresented({ knownVersion, expectedGen }).catch((error) => {
         if (!alive || controller.signal.aborted || !isAccessRevokedError(error)) return
-        evictStale(knownVersion, expectedGen)
+        // Access revocation on warm revalidation is path-scoped: fail closed even if a newer
+        // sibling version landed before this 403/404 arrived, unless already superseded by a tombstone.
+        if (expectedGen === undefined || previewImageCache.getInvalidatedGen(cacheKey) <= expectedGen) {
+          const sameGen = expectedGen === undefined || previewImageCache.getGen(cacheKey) === expectedGen
+          previewImageCache.invalidate(cacheKey)
+          if (sameGen) imageSizeCache.delete(cacheKey)
+          clearLocal()
+          return
+        }
+        if (!syncToLive()) clearLocal()
       })
     }
     const cached = previewImageCache.get(cacheKey)

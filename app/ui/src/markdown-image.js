@@ -293,7 +293,22 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
             }
             bindResult(result, true, knownRev, reqGen)
           }).catch((error) => {
-            if (!controller.signal.aborted && isAccessRevokedError(error)) bindResult(null, true, knownRev, reqGen)
+            if (controller.signal.aborted || !isAccessRevokedError(error)) return
+            // Access revocation on warm revalidation is path-scoped, not revision-scoped:
+            // fail closed even if a newer sibling revision landed before this 403/404 arrived,
+            // unless a newer invalidation tombstone already superseded this request cohort.
+            if (previewImageCache.getInvalidatedGen(cacheKey) <= reqGen) {
+              const sameGen = previewImageCache.getGen(cacheKey) === reqGen
+              previewImageCache.invalidate(cacheKey)
+              if (sameGen) imageSizeCache.delete(cacheKey)
+              setRelease(() => {})
+              setState({ status: 'error', src: undefined, gen: undefined })
+              return
+            }
+            if (!syncToLive()) {
+              setRelease(() => {})
+              setState({ status: 'error', src: undefined, gen: undefined })
+            }
           })
         }
         return () => { unsubInvalidation(); controller.abort(); setRelease(() => {}) }
