@@ -1025,3 +1025,130 @@ test('shell execution resolves only referenced external secrets, and plain ls ne
   assert.equal(rt.secretValue('OP_TOKEN'), wanted)
   assert.equal(rt.secretValue('OP_OTHER'), undefined, 'unreferenced external secrets stay unresolved')
 })
+
+test('secret-refresh-external (resolve=false and resolve=true) and resolveExternalForBot notify rt.secretsChanged and recycle warm local-agent sessions (#3755)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-op-refresh-'))
+  const home = join(dir, 'home')
+  let ctx
+  t.after(async () => {
+    await ctx?.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 })
+  })
+  const v1 = fresh()
+  const v2 = fresh()
+  const v3 = fresh()
+  const fakeOp = createFakeOpBinary(dir, { values: { 'op://Dev/App/token': v1 } })
+  const state = {
+    version: 1,
+    mainBotIds: ['m1'],
+    revision: 1,
+    bots: {
+      m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Chief', lab: 'deepseek', instructions: '', createdAt: 1 },
+      b2: { id: 'b2', sessionId: 'b2', name: 'Worker', role: 'Dev', lab: 'deepseek', instructions: '', createdAt: 2 },
+    },
+    rooms: {},
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+  }
+  const { mkdirSync } = await import('node:fs')
+  mkdirSync(home, { recursive: true })
+  writeFileSync(join(home, 'state.json'), JSON.stringify(state))
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({
+    version: 2,
+    secrets: [
+      { name: 'OP_TOKEN', kind: 'external', providerId: 'onepassword', reference: 'op://Dev/App/token', scope: ['b2'], purpose: 'API', createdAt: 1, updatedAt: 1 },
+    ],
+  }))
+  ctx = fakeContext()
+  const rt = createRuntime(ctx, {
+    home,
+    github: false,
+    diagnosticsFile: false,
+    secretProviders: { onepassword: { bin: fakeOp.bin, binArgs: fakeOp.binArgs } },
+  })
+  await rt.load()
+  await rt.loadSecrets()
+
+  const provider = 'local-codex-cli'
+  const { adapter } = ctx.adapters.find(entry => entry.routes.includes(provider))
+  const origSpawn = adapter.deps.spawnEngine
+  t.mock.method(adapter.deps, 'spawnEngine', () => ({
+    open: async () => ({ threadId: 't-ext', resumed: true, next: () => new Promise(() => {}) }),
+    cancel: () => {},
+    closeSession: async () => {},
+    forget: () => {},
+    close: async () => {},
+  }))
+  t.after(() => { adapter.deps.spawnEngine = origSpawn })
+
+  let secretNotifyCount = 0
+  const origSecretsChanged = rt.secretsChanged
+  rt.secretsChanged = () => {
+    secretNotifyCount += 1
+    origSecretsChanged?.()
+  }
+
+  const warmB2 = () => adapter.liveFor({ sessionId: 'b2', provider, model: 'default' }, 'workspace-write')
+  const waitClosed = async (sid, live) => {
+    for (let i = 0; i < 100 && (!live.dead || adapter.live.has(sid)); i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(live.dead, true, 'warm local-agent live must close after external secret change')
+    assert.equal(adapter.live.has(sid), false)
+  }
+
+  // Case 1: warm session holds v1; secret-refresh-external with resolve: false invalidates cache and revokes live immediately.
+  const live1 = await warmB2()
+  assert.equal(live1.secrets.DSH_SECRET_OP_TOKEN, v1)
+  secretNotifyCount = 0
+  fakeOp.setState({ values: { 'op://Dev/App/token': v2 } })
+  const resFalse = await rt.secretEndpoint('secret-refresh-external', { resolve: false })
+  assert.equal(resFalse.refreshed, true)
+  assert.equal(secretNotifyCount, 1, 'invalidateExternal notified rt.secretsChanged')
+  assert.equal(rt.secretValue('OP_TOKEN'), undefined)
+  await waitClosed('b2', live1)
+
+  // Case 2: warm session holds stale empty env after invalidation; secret-refresh-external with resolve: true
+  // invalidates AND resolves v2, notifying rt.secretsChanged on both steps and closing the stale session.
+  const live2 = adapter.createLive({
+    sessionId: 'b2',
+    route: provider,
+    spec: adapter.specOf(provider),
+    engine: adapter.deps.spawnEngine('codex', provider, adapter.specOf(provider)),
+    secrets: { DSH_SECRET_OP_TOKEN: v1 },
+    record: undefined,
+    effectivePreset: 'workspace-write',
+    model: 'default',
+  })
+  live2._registered = true
+  adapter.live.set('b2', live2)
+  secretNotifyCount = 0
+  const resTrue = await rt.secretEndpoint('secret-refresh-external', { resolve: true })
+  assert.equal(resTrue.resolved, 1)
+  assert.equal(rt.secretValue('OP_TOKEN'), v2)
+  assert.equal(secretNotifyCount, 2, 'resolve=true notified rt.secretsChanged on both invalidateExternal and resolveExternalForBot')
+  await waitClosed('b2', live2)
+
+  // Case 3: direct resolveExternalForBot() populating a rotated value (independent of invalidateExternal) also recycles stale warm live.
+  fakeOp.setState({ values: { 'op://Dev/App/token': v3 } })
+  await rt.secretEndpoint('secret-refresh-external', { resolve: false })
+  const live3 = adapter.createLive({
+    sessionId: 'b2',
+    route: provider,
+    spec: adapter.specOf(provider),
+    engine: adapter.deps.spawnEngine('codex', provider, adapter.specOf(provider)),
+    secrets: { DSH_SECRET_OP_TOKEN: v2 },
+    record: undefined,
+    effectivePreset: 'workspace-write',
+    model: 'default',
+  })
+  live3._registered = true
+  adapter.live.set('b2', live3)
+  secretNotifyCount = 0
+  const directRes = await rt.resolveExternalForBot('b2')
+  assert.equal(directRes.resolved, 1)
+  assert.equal(rt.secretValue('OP_TOKEN'), v3)
+  assert.equal(secretNotifyCount, 1, 'resolveExternalForBot notified rt.secretsChanged when changedAny is true')
+  await waitClosed('b2', live3)
+})

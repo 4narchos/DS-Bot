@@ -1596,6 +1596,7 @@ export function install(rt) {
     if (changedAny) {
       rebuildRedactor()
       scheduleRefreshEnv()
+      rt.secretsChanged?.()
     }
     return { resolved, failed, errors }
   }
@@ -1647,6 +1648,7 @@ export function install(rt) {
     if (shellMode() === 'file') secretRefs.cleanupShellFiles()
     rebuildRedactor()
     scheduleRefreshEnv()
+    rt.secretsChanged?.()
   }
   const onPrefsChanged = ({ shellModeChanged = false, providersChanged = false } = {}) => {
     if (providersChanged) {
