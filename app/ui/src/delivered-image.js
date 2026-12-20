@@ -238,27 +238,28 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
   const ref = useRef(null)
   const imgRef = useRef(null)
   const effectReleaseRef = useRef(() => {})
-  const pinnedRef = useRef({ key: null, src: null, rev: null })
+  const pinnedRef = useRef({ key: null, src: null, rev: null, gen: null })
   const src = srcState.key === cacheKey ? srcState.url : null
 
   // Pin any live/deferred blob URL for this exact cacheKey during commit; if the entry
   // was already evicted and revoked before commit, tryAcquire returns null so useEffect
   // re-downloads instead of rendering a dead blob URL.
   useLayoutEffect(() => {
-    if (!cacheKey || !src) {
-      pinnedRef.current = { key: null, src: null, rev: null }
+    if (!cacheKey || !src || previewImageCache.isInvalidated(cacheKey)) {
+      pinnedRef.current = { key: null, src: null, rev: null, gen: null }
       return undefined
     }
     const release = previewImageCache.tryAcquire(cacheKey, src)
     if (!release) {
-      pinnedRef.current = { key: null, src: null, rev: null }
+      pinnedRef.current = { key: null, src: null, rev: null, gen: null }
       return undefined
     }
     const rev = previewImageCache.peekRev(cacheKey, src)
-    pinnedRef.current = { key: cacheKey, src, rev }
+    const gen = previewImageCache.getGen(cacheKey)
+    pinnedRef.current = { key: cacheKey, src, rev, gen }
     return () => {
       if (pinnedRef.current.key === cacheKey && pinnedRef.current.src === src) {
-        pinnedRef.current = { key: null, src: null, rev: null }
+        pinnedRef.current = { key: null, src: null, rev: null, gen: null }
       }
       release()
     }
@@ -402,20 +403,34 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       }
     }
     // If `useLayoutEffect` pinned a live blob URL for this cacheKey that subsequently moved
-    // into `deferred` under LRU pressure before this passive effect ran, keep using it.
+    // into `deferred` under LRU pressure before this passive effect ran, keep using it only
+    // while its generation is still current and not invalidated.
     if (pinnedRef.current.key === cacheKey && pinnedRef.current.src) {
-      const pinned = pinnedRef.current.src
-      const pinnedRelease = previewImageCache.tryAcquire(cacheKey, pinned)
-      if (pinnedRelease) {
-        const reqGen = previewImageCache.getGen(cacheKey)
-        setRelease(pinnedRelease)
-        setLoadedSrc(pinned)
+      if (previewImageCache.isInvalidated(cacheKey)) {
+        setRelease(() => {})
+        setSrcState(nextKeyedUrl(cacheKey, null))
+        setLoadedSrc(null)
         setSettled(true)
-        revalidate(previewImageCache.peekRev(cacheKey, pinned) ?? pinnedRef.current.rev, reqGen)
         return () => {
           alive = false
           controller.abort()
           setRelease(() => {})
+        }
+      }
+      const pinned = pinnedRef.current.src
+      const pinnedGen = pinnedRef.current.gen
+      if (pinnedGen !== null && previewImageCache.getGen(cacheKey) === pinnedGen) {
+        const pinnedRelease = previewImageCache.tryAcquire(cacheKey, pinned)
+        if (pinnedRelease) {
+          setRelease(pinnedRelease)
+          setLoadedSrc(pinned)
+          setSettled(true)
+          revalidate(previewImageCache.peekRev(cacheKey, pinned) ?? pinnedRef.current.rev, pinnedGen)
+          return () => {
+            alive = false
+            controller.abort()
+            setRelease(() => {})
+          }
         }
       }
     }
@@ -424,8 +439,13 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
     setSettled(false)
     const start = () => {
       const reqGen = previewImageCache.getGen(cacheKey)
-      void fetchPresented({ expectedGen: reqGen }).catch(() => {
-        if (alive && !controller.signal.aborted) setSettled(true)
+      void fetchPresented({ expectedGen: reqGen }).catch((error) => {
+        if (!alive || controller.signal.aborted) return
+        if (isAccessRevokedError(error) && previewImageCache.getGen(cacheKey) === reqGen) {
+          previewImageCache.invalidate(cacheKey)
+          imageSizeCache.delete(cacheKey)
+        }
+        setSettled(true)
       })
     }
     let observer
@@ -481,8 +501,12 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
         onError: () => {
           if (cacheKey) {
             const cur = previewImageCache.peek(cacheKey)
-            if (cur === src) previewImageCache.invalidate(cacheKey)
-            if (cur === src || cur === null) imageSizeCache.delete(cacheKey)
+            const ownsKey = cur === src
+              || (cur === null && pinnedRef.current.src === src && pinnedRef.current.gen !== null && previewImageCache.getGen(cacheKey) === pinnedRef.current.gen)
+            if (ownsKey) {
+              previewImageCache.invalidate(cacheKey)
+              imageSizeCache.delete(cacheKey)
+            }
           }
           const release = effectReleaseRef.current
           effectReleaseRef.current = () => {}

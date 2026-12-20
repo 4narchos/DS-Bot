@@ -90,12 +90,19 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
     keyGenerations.set(key, entry)
   }
 
-  const pruneKeyGenerations = () => {
-    if (keyGenerations.size <= MAX_KEY_GEN_ENTRIES) return
+  const pruneKeyGenerations = (protectedKey) => {
+    if (keyGenerations.size - entries.size <= MAX_KEY_GEN_ENTRIES) return
+    let unpinned = 0
     for (const candidate of keyGenerations.keys()) {
-      if (keyGenerations.size <= MAX_KEY_GEN_ENTRIES) break
+      if (!entries.has(candidate) && !deferredKeyCounts.has(candidate)) unpinned += 1
+    }
+    if (unpinned <= MAX_KEY_GEN_ENTRIES) return
+    for (const candidate of keyGenerations.keys()) {
+      if (unpinned <= MAX_KEY_GEN_ENTRIES) break
+      if (candidate === protectedKey) continue
       if (entries.has(candidate) || deferredKeyCounts.has(candidate)) continue
       keyGenerations.delete(candidate)
+      unpinned -= 1
     }
   }
 
@@ -110,7 +117,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
     const gen = ++nextGen
     if (prev) keyGenerations.delete(key)
     keyGenerations.set(key, { gen, fp, rev })
-    pruneKeyGenerations()
+    pruneKeyGenerations(key)
     return gen
   }
 
@@ -299,7 +306,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       const gen = ++nextGen
       if (prev) keyGenerations.delete(key)
       keyGenerations.set(key, { gen, fp: null, rev: null })
-      pruneKeyGenerations()
+      pruneKeyGenerations(key)
       return gen
     },
     clear() {

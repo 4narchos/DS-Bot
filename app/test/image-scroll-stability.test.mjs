@@ -1829,7 +1829,6 @@ test('WorkspaceImage onError drops its own cache ref immediately so deferred doe
     assert.notEqual(previewImageCache.getGen(fpKey), g1, 'distinct data URL with same rev bumps generation')
 
     // Concurrent cold WorkspaceImage mounts sharing a cacheKey both transition to ready (never stuck loading).
-    const coldKey = 'md-img:s-ws-cold::img/shared.png'
     const coldResolvers = []
     globalThis.__imgScrollCall = () => new Promise((resolve) => { coldResolvers.push(resolve) })
     const mCold1 = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-cold' } },
@@ -2001,6 +2000,83 @@ test('WorkspaceImage onError drops its own cache ref immediately so deferred doe
       mDelA.unmount()
       mDelB.unmount()
       mDelC.unmount()
+
+      // DeliveredImage pinnedRef handoff must drop invalidated blob instead of reusing it or
+      // mis-capturing the tombstone generation in passive useEffect.
+      const pinInvKey = 'delivered:s-del-pin-inv:11:0'
+      const pinInvUrl = 'blob:http://localhost/del-pin-inv'
+      previewImageCache.set(pinInvKey, { url: pinInvUrl, bytes: 32, isBlob: true, rev: 'v1' })
+      let pinInvCalls = 0
+      globalThis.__imgScrollCall = () => {
+        pinInvCalls += 1
+        return new Promise(() => {})
+      }
+      function LayoutInvalidateProbe({ onLayout }) {
+        useLayoutEffect(() => { onLayout() }, [onLayout])
+        return null
+      }
+      const mPinInv = mount(h('div', null,
+        h(DeliveredImage, { card: h('div', null, 'pin.png'), actionUrl: 'present://file?sessionId=s-del-pin-inv&seq=11&index=0', name: 'pin.png', description: '' }),
+        h(LayoutInvalidateProbe, { onLayout: () => previewImageCache.invalidate(pinInvKey) }),
+      ))
+      await flush()
+      assert.equal(mPinInv.host.querySelector('img'), null, 'pinnedRef handoff does not keep rendering invalidated blob')
+      assert.equal(pinInvCalls, 0, 'pinnedRef handoff does not revalidate invalidated blob under tombstone gen')
+      mPinInv.unmount()
+
+      // Cold-load 403/404 in WorkspaceImage and DeliveredImage tombstones keyGenerations so an earlier
+      // concurrent cold response cannot resurrect the revoked image.
+      const coldRevWsKey = 'md-img:s-ws-cold-403::img/gone.png'
+      const coldRevWsHandlers = []
+      globalThis.__imgScrollCall = () => new Promise((resolve, reject) => { coldRevWsHandlers.push({ resolve, reject }) })
+      const mColdRev1 = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-cold-403' } },
+        h(MarkdownImage, { src: 'img/gone.png', alt: 'gone-1' })))
+      const mColdRev2 = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-cold-403' } },
+        h(MarkdownImage, { src: 'img/gone.png', alt: 'gone-2' })))
+      await flush()
+      coldRevWsHandlers[1].reject(Object.assign(new Error('forbidden'), { code: 'bot/forbidden' }))
+      await flush()
+      assert.equal(previewImageCache.isInvalidated(coldRevWsKey), true, 'WorkspaceImage cold-load 403 tombstones key')
+      coldRevWsHandlers[0].resolve({ mime: 'image/png', bytes: dataPng, rev: 'rev-R' })
+      await flush()
+      assert.equal(previewImageCache.has(coldRevWsKey), false, 'concurrent earlier cold WorkspaceImage response cannot resurrect 403 image')
+      assert.equal(mColdRev1.host.querySelector('img'), null)
+      mColdRev1.unmount()
+      mColdRev2.unmount()
+
+      const coldRevDelKey = 'delivered:s-del-cold-404:12:0'
+      const coldRevDelHandlers = []
+      globalThis.__imgScrollCall = () => new Promise((resolve, reject) => { coldRevDelHandlers.push({ resolve, reject }) })
+      const coldDelProps = { card: h('div', null, 'gone.png'), actionUrl: 'present://file?sessionId=s-del-cold-404&seq=12&index=0', name: 'gone.png', description: '' }
+      const mColdDel1 = mount(h(DeliveredImage, coldDelProps))
+      const mColdDel2 = mount(h(DeliveredImage, coldDelProps))
+      await flush()
+      coldRevDelHandlers[1].reject(Object.assign(new Error('not found'), { code: 'bot/not-found' }))
+      await flush()
+      assert.equal(previewImageCache.isInvalidated(coldRevDelKey), true, 'DeliveredImage cold-load 404 tombstones key')
+      const coldDelSize = Buffer.from(dataPng, 'base64').byteLength
+      coldRevDelHandlers[0].resolve({ name: 'gone.png', mime: 'image/png', bytes: dataPng, size: coldDelSize, offset: 0, nextOffset: coldDelSize, done: true, version: 'v1' })
+      await flush()
+      assert.equal(previewImageCache.has(coldRevDelKey), false, 'concurrent earlier cold DeliveredImage response cannot resurrect 404 image')
+      assert.equal(createdDelBlobs, 0, 'concurrent earlier cold DeliveredImage response allocates no blob after 404 tombstone')
+      mColdDel1.unmount()
+      mColdDel2.unmount()
+
+      // Stale WorkspaceImage onError after newer rev-B LRU-evicted must not delete rev-B dimensions.
+      const errDimKey = 'md-img:s-ws-err-dim::img/dim.png'
+      previewImageCache.set(errDimKey, { url: badUrl, bytes: badUrl.length, isBlob: false, rev: 'rev-A' })
+      globalThis.__imgScrollCall = () => new Promise(() => {})
+      const mErrDim = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-err-dim' } },
+        h(MarkdownImage, { src: 'img/dim.png', alt: 'dim' })))
+      await flush()
+      previewImageCache.set(errDimKey, { url: urlB, bytes: urlB.length, isBlob: false, rev: 'rev-B' })
+      imageSizeCache.set(errDimKey, 900, 300, 'rev-B')
+      previewImageCache.delete(errDimKey)
+      const errDimImg = mErrDim.host.querySelector('img')
+      assert.ok(errDimImg)
+      act(() => { errDimImg.dispatchEvent({ type: 'error', bubbles: false }) })
+      assert.deepEqual(imageSizeCache.get(errDimKey), { width: 900, height: 300 }, 'stale rev-A onError preserves evicted rev-B dimensions')
+      mErrDim.unmount()
     } finally {
       URL.createObjectURL = prevCreateUrl
     }

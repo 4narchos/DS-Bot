@@ -298,8 +298,13 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
     setState({ status: 'loading', src: undefined, gen: undefined })
     void call('markdown-image', payload, controller.signal).then(result => {
       if (!controller.signal.aborted) bindResult(result, false, undefined, reqGen)
-    }).catch(() => {
-      if (!controller.signal.aborted) setState({ status: 'error', src: undefined, gen: undefined })
+    }).catch((error) => {
+      if (controller.signal.aborted) return
+      if (isAccessRevokedError(error) && previewImageCache.getGen(cacheKey) === reqGen) {
+        previewImageCache.invalidate(cacheKey)
+        imageSizeCache.delete(cacheKey)
+      }
+      setState({ status: 'error', src: undefined, gen: undefined })
     })
     return () => { controller.abort(); setRelease(() => {}) }
   }, [cacheKey, sessionId, botId, path, attempt])
@@ -326,8 +331,8 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
         effectReleaseRef.current = () => {}
         if (cur === state.src || (state.gen !== undefined && previewImageCache.getGen(cacheKey) === state.gen)) {
           previewImageCache.invalidate(cacheKey)
+          imageSizeCache.delete(cacheKey)
         }
-        imageSizeCache.delete(cacheKey)
       }
       props.onError?.(event)
     },
