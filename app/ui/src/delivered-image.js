@@ -48,6 +48,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
   const failedUrlRef = useRef(null)
   const freshLoadRef = useRef(false)
   const delayLoadRef = useRef(0)
+  const effectReleaseRef = useRef(() => {})
   useEffect(() => {
     const peeked = !direct && sessionId && attachmentId ? previewImageCache.peek(cacheKey) : null
     setLoadedState(nextKeyedUrl(cacheKey, peeked))
@@ -67,10 +68,12 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
     }
     let alive = true
     let timer
-    let release = () => {}
+    const setRelease = (fn) => {
+      effectReleaseRef.current()
+      effectReleaseRef.current = fn
+    }
     const bind = (url) => {
-      release()
-      release = previewImageCache.acquire(cacheKey, url)
+      setRelease(previewImageCache.acquire(cacheKey, url))
       setLoadedState(nextKeyedUrl(cacheKey, url))
       setPendingLoad(false)
     }
@@ -82,7 +85,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
       const hit = previewImageCache.get(cacheKey)
       if (hit && hit !== failedUrlRef.current) {
         bind(hit)
-        return () => { alive = false; release() }
+        return () => { alive = false; setRelease(() => {}) }
       }
     }
     setPendingLoad(true)
@@ -104,7 +107,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
     } else {
       tryLoad(fresh)
     }
-    return () => { alive = false; clearTimeout(timer); release() }
+    return () => { alive = false; clearTimeout(timer); setRelease(() => {}) }
   }, [direct, sessionId, parent, mode, ancestors, attachmentId, cacheKey, cycle, loadImage])
 
   if (!src) {
@@ -161,8 +164,12 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
       onError: () => {
         if (direct) { setDirectFailed(true); return }
         const cur = previewImageCache.peek(cacheKey)
-        if (cur === src) previewImageCache.delete(cacheKey)
-        if (cur === src || cur === null) imageSizeCache.delete(dimKey)
+        if (cur === src || cur === null) {
+          effectReleaseRef.current()
+          effectReleaseRef.current = () => {}
+          if (cur === src) previewImageCache.delete(cacheKey)
+          imageSizeCache.delete(dimKey)
+        }
         failedUrlRef.current = src
         setLoadedState({ key: cacheKey, url: null })
         const n = retryCountRef.current

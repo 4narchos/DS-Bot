@@ -1775,6 +1775,42 @@ test('WorkspaceImage onError drops its own cache ref immediately so deferred doe
     assert.equal(previewImageCache.has(cacheKey), false, 'deleted from live cache on error')
     assert.equal(previewImageCache.peekRev(cacheKey, badUrl), null, 'effect ref released before delete so deferred bucket is empty')
     m.unmount()
+
+    // Same-rev revalidation keeps imageSizeCache even if cacheKey was evicted into deferred while in flight.
+    const evictKey = 'md-img:s-ws-evict::img/chart2.png'
+    previewImageCache.set(evictKey, { url: badUrl, bytes: badUrl.length, isBlob: false, rev: 'v-evict' })
+    imageSizeCache.set(evictKey, 640, 360)
+    let resolveReval
+    globalThis.__imgScrollCall = () => new Promise((resolve) => { resolveReval = resolve })
+    const mEv = mount(h(MarkdownImageSession.Provider, { value: { sessionId: 's-ws-evict' } },
+      h(MarkdownImage, { src: 'img/chart2.png', alt: 'chart2' })))
+    await flush()
+    previewImageCache.delete(evictKey)
+    assert.equal(previewImageCache.has(evictKey), false, 'evicted from live entries while revalidation is in flight')
+    assert.equal(previewImageCache.peekRev(evictKey, badUrl), 'v-evict', 'still pinned in deferred')
+    resolveReval({ mime: 'image/png', bytes: dataPng, rev: 'v-evict' })
+    await flush()
+    assert.deepEqual(imageSizeCache.get(evictKey), { width: 640, height: 360 }, 'same-rev revalidation preserves dimensions after eviction to deferred')
+    mEv.unmount()
+
+    // UserImageThumb onError releases its cache ref before deleting so blob previews revoke immediately.
+    const revoked = []
+    URL.revokeObjectURL = url => revoked.push(url)
+    const uKey = 's-u-err::::a1:p'
+    const blobUrl = 'blob:http://localhost/u-err-1'
+    previewImageCache.set(uKey, { url: blobUrl, bytes: 100, isBlob: true, rev: 'u1' })
+    const mU = mount(h(UserImageThumb, {
+      sessionId: 's-u-err',
+      attachment: { attachmentId: 'a1', name: 'u.png' },
+      loadImage: async () => null,
+    }))
+    await flush()
+    const uImg = mU.host.querySelector('img')
+    assert.ok(uImg, 'UserImageThumb renders cached blob preview')
+    uImg.dispatchEvent({ type: 'error', bubbles: false })
+    assert.equal(previewImageCache.has(uKey), false, 'UserImageThumb deletes broken entry on error')
+    assert.ok(revoked.includes(blobUrl), 'UserImageThumb releases cache ref immediately so blob URL revokes before unmount')
+    mU.unmount()
   } finally {
     URL.revokeObjectURL = prevRevoke
     globalThis.__imgScrollCall = prevCall
