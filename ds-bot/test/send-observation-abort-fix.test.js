@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { install as installBotTasks } from '../src/host/bot-tasks.js'
 import { install as installChannel } from '../src/host/channel.js'
 import { install as installDshAdapter } from '../src/host/dsh-adapter.js'
@@ -8,7 +11,7 @@ import { hostText, installLocale } from '../src/client/i18n.js'
 import '../src/client/locales/all.js'
 import { fakeContext } from './fake-ctx.js'
 
-function makeBotTasksHarness({ bots = {}, rooms = {}, readSessionEvidence, agents, sessions } = {}) {
+function makeBotTasksHarness({ home = '/tmp', bots = {}, rooms = {}, readSessionEvidence, agents, sessions } = {}) {
   const ctx = fakeContext({
     services: {
       ...(agents ? { agents } : {}),
@@ -40,7 +43,7 @@ function makeBotTasksHarness({ bots = {}, rooms = {}, readSessionEvidence, agent
   }
   const rt = {
     ctx,
-    home: '/tmp',
+    home,
     state: { bots, rooms },
     chatOwners,
     roomOwners,
@@ -394,4 +397,137 @@ test('channel.js threads freshAttempt on send and maps SESSION_QUERY_ABORTED to 
   assert.ok(failures.some(f => f.code === 'SESSION_QUERY_ABORTED' && f.level === 'warn'))
 
   await ctx.dispose()
+})
+
+test('replayed raw fresh:true send after segment rotation and host restart still deduplicates against historical segment without calling prompt', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-fresh-restart-'))
+  try {
+    const persistedBySession = new Map()
+    const promptCalls = []
+
+    const createHost = ({ currentSessionId, segments }) => {
+      const bot = { id: 'b1', sessionId: currentSessionId, segments }
+      const ctx = fakeContext()
+      const chatOwners = new Map([[currentSessionId, 'b1']])
+      const pastOwners = new Map()
+      for (const seg of segments) {
+        if (seg?.sessionId) pastOwners.set(seg.sessionId, { botId: 'b1' })
+      }
+      const rt = {
+        ctx,
+        home,
+        config: {},
+        state: { bots: { b1: bot }, rooms: {} },
+        chatOwners,
+        roomOwners: new Map(),
+        groupOwners: new Map(),
+        taskOwners: new Map(),
+        pastOwners,
+        live: new Map(),
+        readOnly: () => undefined,
+        botOf: id => (id === 'b1' ? bot : undefined),
+        roomOf: () => undefined,
+        chatOf: () => bot.sessionId,
+        load: async () => {},
+        refresh: async () => {},
+        snapshot: () => ({}),
+        phoneServe: () => {},
+        noteFailure: () => {},
+        ensureCapabilities: async () => {},
+        confirmSessionFlushed: async () => true,
+        readSessionEvidence: async (sid) => ({
+          status: 'ok',
+          persisted: true,
+          source: 'persisted',
+          events: persistedBySession.get(sid) ?? [],
+        }),
+        warn: () => {},
+      }
+      installBotTasks(rt)
+      ctx.sessionController = {
+        prompt: async ({ sessionId, requestId }) => {
+          promptCalls.push({ sessionId, requestId })
+          const list = persistedBySession.get(sessionId) ?? []
+          list.push({ seq: list.length, type: 'user/message', data: { source: { kind: 'user', rpcId: requestId } } })
+          persistedBySession.set(sessionId, list)
+          return { accepted: true }
+        },
+      }
+      installChannel(rt)
+      return { ctx, rt }
+    }
+
+    // 1. Host 1 receives a fresh:true send on segment A; prompt runs and persists user/message.
+    const host1 = createHost({ currentSessionId: 'seg-a', segments: [] })
+    const res1 = await host1.rt.channelCall('send', {
+      sessionId: 'b1',
+      text: 'do once',
+      requestId: 'req-once-1',
+      fresh: true,
+    })
+    assert.equal(res1.ok, true, JSON.stringify(res1))
+    assert.deepEqual(promptCalls, [{ sessionId: 'seg-a', requestId: 'req-once-1' }])
+    await host1.ctx.dispose()
+
+    // 2. Bot rotates A -> B (even beyond the recent-6 segment window), host restarts with empty memory.
+    const filler = Array.from({ length: 7 }, (_, i) => ({ sessionId: `seg-filler-${i}` }))
+    const host2 = createHost({ currentSessionId: 'seg-b', segments: [{ sessionId: 'seg-a' }, ...filler] })
+    const scannedOnReplay = []
+    const origRead = host2.rt.readSessionEvidence
+    host2.rt.readSessionEvidence = async (sid, ...rest) => {
+      scannedOnReplay.push(sid)
+      return origRead(sid, ...rest)
+    }
+
+    // 3. Replaying raw fresh:true with the same requestId MUST scan seg-a and skip prompt().
+    const res2 = await host2.rt.channelCall('send', {
+      sessionId: 'b1',
+      text: 'do once',
+      requestId: 'req-once-1',
+      fresh: true,
+    })
+    assert.equal(res2.ok, true, JSON.stringify(res2))
+    assert.ok(scannedOnReplay.includes('seg-a'), `expected cold scan of seg-a, saw: ${scannedOnReplay.join(', ')}`)
+    assert.equal(promptCalls.length, 1, 'replayed raw fresh:true request must never call prompt a second time')
+
+    // 4. A brand-new UUID on host2 still performs 0 cold reads of historical segments
+    //    (seg-b may be inspected by inspectBurnedPrompt / confirmSendForHttp because it is not mocked as a live agent).
+    scannedOnReplay.length = 0
+    const res3 = await host2.rt.channelCall('send', {
+      sessionId: 'b1',
+      text: 'brand new',
+      requestId: 'req-new-2',
+      fresh: true,
+    })
+    assert.equal(res3.ok, true, JSON.stringify(res3))
+    assert.deepEqual(
+      scannedOnReplay.filter(sid => sid !== 'seg-b'),
+      [],
+      `brand-new fresh:true send must not read historical segments, saw: ${scannedOnReplay.join(', ')}`,
+    )
+    assert.equal(promptCalls.length, 2)
+    await host2.ctx.dispose()
+
+    // 5. Corrupt send-admissions index fails closed: fresh:true runs cold dedupe instead of bypassing.
+    writeFileSync(join(home, 'send-admissions.jsonl'), '{not-valid-json\n', 'utf8')
+    const host3 = createHost({ currentSessionId: 'seg-b', segments: [{ sessionId: 'seg-a' }] })
+    const scannedOnCorrupt = []
+    const origRead3 = host3.rt.readSessionEvidence
+    host3.rt.readSessionEvidence = async (sid, ...rest) => {
+      scannedOnCorrupt.push(sid)
+      return origRead3(sid, ...rest)
+    }
+    const res4 = await host3.rt.channelCall('send', {
+      sessionId: 'b1',
+      text: 'do once',
+      requestId: 'req-once-1',
+      fresh: true,
+    })
+    assert.equal(res4.ok, true, JSON.stringify(res4))
+    assert.ok(scannedOnCorrupt.includes('seg-a'), 'corrupt index must fail closed and scan historical segment seg-a')
+    assert.equal(promptCalls.length, 2, 'corrupt index must never allow duplicate prompt')
+    await host3.ctx.dispose()
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
 })

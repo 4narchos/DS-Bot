@@ -10,8 +10,9 @@
 // 2. Safe startup retirement of legacy active `bot.tasks[]` and `task:*` coordination rows
 //    so teams upgrading from v0.3.9–v0.4.3 never stall or lose historical chat segments.
 // 3. Explicit `bot/unsupported` rejections for retired endpoints (`bot-move-to-background`, etc.).
-import { rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, rmSync, writeSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { syncDirSync } from './files.js'
 import { HISTORY_TIMEOUT_MS, SEND_CONFIRM_CLAIM_WAIT_MS, SOURCE_KIND, safeSendConfirmErrorCode } from './constants.js'
 import { cleanText } from './diagnostics.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
@@ -35,6 +36,107 @@ export function install(rt) {
   const sessionRpcDurability = new Map() // sessionId -> Map<rpcId, { durable, userMessage }>
   const inspectedSettledSessionRpcIds = new Map() // immutable sessionId -> Map<rpcId, { userMessage: boolean }>
   const reissuedRpcIds = new Map()
+  const sendAdmissionsPath = typeof rt.home === 'string' && rt.home !== '' ? join(rt.home, 'send-admissions.jsonl') : undefined
+  let durableSendIndexLoaded = false
+  let durableSendIndexHealthy = true
+  const durableSendIndex = new Map() // ownerKey -> Map<requestId, Set<sessionId>>
+
+  const addDurableSendEntry = (ownerKey, requestId, sessionId) => {
+    if (typeof ownerKey !== 'string' || ownerKey === '' || typeof requestId !== 'string' || requestId === '' || typeof sessionId !== 'string' || sessionId === '') return false
+    let byRequest = durableSendIndex.get(ownerKey)
+    if (byRequest === undefined) {
+      byRequest = new Map()
+      durableSendIndex.set(ownerKey, byRequest)
+    }
+    let sessions = byRequest.get(requestId)
+    if (sessions === undefined) {
+      sessions = new Set()
+      byRequest.set(requestId, sessions)
+    }
+    if (sessions.has(sessionId)) return false
+    sessions.add(sessionId)
+    return true
+  }
+
+  const loadDurableSendIndex = () => {
+    if (durableSendIndexLoaded) return durableSendIndexHealthy
+    durableSendIndexLoaded = true
+    if (sendAdmissionsPath === undefined) {
+      durableSendIndexHealthy = false
+      return false
+    }
+    let raw
+    try {
+      raw = readFileSync(sendAdmissionsPath, 'utf8')
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        durableSendIndexHealthy = true
+        return true
+      }
+      durableSendIndexHealthy = false
+      rt.warn?.('ds-bot: could not read send-admissions index %s; fresh sends will run cold dedupe: %s', sendAdmissionsPath, error?.message ?? error)
+      return false
+    }
+    let healthy = true
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim()
+      if (trimmed === '') continue
+      try {
+        const entry = JSON.parse(trimmed)
+        if (typeof entry?.o !== 'string' || entry.o === ''
+          || typeof entry?.r !== 'string' || entry.r === ''
+          || typeof entry?.s !== 'string' || entry.s === '') {
+          healthy = false
+          continue
+        }
+        addDurableSendEntry(entry.o, entry.r, entry.s)
+      } catch {
+        healthy = false
+      }
+    }
+    if (!healthy) {
+      durableSendIndexHealthy = false
+      rt.warn?.('ds-bot: send-admissions index %s contains invalid lines; fresh sends will run cold dedupe', sendAdmissionsPath)
+    }
+    return durableSendIndexHealthy
+  }
+
+  const recordSendAttempt = ({ ref, sessionId, requestId } = {}) => {
+    if (typeof requestId !== 'string' || requestId === '' || requestId.startsWith('im:') || requestId.startsWith('api:')) return false
+    if (typeof sessionId !== 'string' || sessionId === '') return false
+    const ownerKey = ownerKeyOf(logicalOwnerOf(sessionId) ?? logicalOwnerOf(ref))
+    if (ownerKey === undefined) return false
+    loadDurableSendIndex()
+    if (!addDurableSendEntry(ownerKey, requestId, sessionId)) return durableSendIndexHealthy
+    if (sendAdmissionsPath === undefined) {
+      durableSendIndexHealthy = false
+      return false
+    }
+    let fd
+    try {
+      const dir = dirname(sendAdmissionsPath)
+      const created = !existsSync(sendAdmissionsPath)
+      if (created) mkdirSync(dir, { recursive: true })
+      fd = openSync(sendAdmissionsPath, 'a', 0o600)
+      const buf = Buffer.from(`${JSON.stringify({ o: ownerKey, r: requestId, s: sessionId, t: Date.now() })}\n`, 'utf8')
+      let offset = 0
+      while (offset < buf.length) {
+        offset += writeSync(fd, buf, offset, buf.length - offset)
+      }
+      fsyncSync(fd)
+      closeSync(fd)
+      fd = undefined
+      if (created) syncDirSync(dir)
+      return true
+    } catch (error) {
+      if (fd !== undefined) {
+        try { closeSync(fd) } catch {}
+      }
+      durableSendIndexHealthy = false
+      rt.warn?.('ds-bot: could not append send-admissions index %s; fresh sends will run cold dedupe: %s', sendAdmissionsPath, error?.message ?? error)
+      return false
+    }
+  }
 
   ctx.effect?.(() => () => {
     disposed = true
@@ -45,6 +147,9 @@ export function install(rt) {
     sessionRpcDurability.clear()
     inspectedSettledSessionRpcIds.clear()
     reissuedRpcIds.clear()
+    durableSendIndex.clear()
+    durableSendIndexLoaded = false
+    durableSendIndexHealthy = true
     archivedTaskSessions.clear()
   }, 'ds-bot: retired bot-tasks cleanup')
 
@@ -1375,6 +1480,31 @@ export function install(rt) {
       for (const room of Object.values(state.rooms ?? {})) addRoomCandidates(room, false)
     }
 
+    // Consult the durable cross-segment send index before allowing a `fresh` send to skip
+    // cold scans: a replayed raw `fresh: true` request after segment rotation and host
+    // restart MUST still scan every recorded session (even beyond the recent-6 window).
+    const indexHealthy = loadDurableSendIndex()
+    let recordedBefore = false
+    const recordedKeys = new Set()
+    if (ownerKey !== undefined) recordedKeys.add(ownerKey)
+    if (Array.isArray(refs)) {
+      for (const extraRef of refs) {
+        const extraKey = ownerKeyOf(logicalOwnerOf(extraRef))
+        if (extraKey !== undefined) recordedKeys.add(extraKey)
+      }
+    }
+    for (const key of recordedKeys) {
+      const recordedSids = durableSendIndex.get(key)?.get(requestId)
+      if (!recordedSids || recordedSids.size === 0) continue
+      recordedBefore = true
+      const currentSid = key.startsWith('room:')
+        ? rt.sessionOfRoom?.(rt.roomOf(key.slice(5)))
+        : rt.chatOf(key.slice(4))
+      for (const sid of recordedSids) {
+        addCandidate(sid, sid !== currentSid, true)
+      }
+    }
+
     // Check canonical persisted room ledger evidence first (works both on the live host
     // after an earlier DSH flush failure and after a host restart from disk snapshots).
     let pendingLedgerHit
@@ -1447,7 +1577,17 @@ export function install(rt) {
       return undefined
     }
     const isApiRequest = typeof requestId === 'string' && requestId.startsWith('api:')
-    const skipColdScan = !callerSupplied || (freshAttempt === true && !isImRequest && !isApiRequest)
+    // Only skip cold archive scans for brand-new, non-IM/non-API sends that have never been
+    // recorded in the durable cross-segment send index (and only while that index is healthy).
+    // Any replayed `fresh: true` request after rotation/restart hits `recordedBefore` and runs
+    // the full cold scan.
+    const skipColdScan = !callerSupplied || (
+      freshAttempt === true
+      && !isImRequest
+      && !isApiRequest
+      && indexHealthy
+      && !recordedBefore
+    )
     if (skipColdScan || coldCandidates.length === 0) {
       return pendingLedgerHit ?? (await resolveReissuedHit()) ?? { admitted: false }
     }
@@ -2173,6 +2313,7 @@ export function install(rt) {
     waitForUserMessagePersisted,
     noteAdmittedRpc,
     noteSendPrompted,
+    recordSendAttempt,
     noteRoomLedgerRpcDurable,
     isHandingOff: () => false,
     isTaskSettling: () => false,
