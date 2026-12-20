@@ -3,7 +3,7 @@
 export const ES = {
   'Set up Microsoft access': 'Configurar acceso a Microsoft',
   'Open Microsoft Entra admin center → App registrations → New registration.': 'Abre el centro de administración de Microsoft Entra → Registros de aplicaciones → Nuevo registro.',
-  'Name the app DS Bot Mail and choose Personal Microsoft accounts.': 'Llama a la aplicación DS Bot Mail y elige Cuentas personales de Microsoft.',
+  'Name the app DS Bot Mail and choose Accounts in any organizational directory and personal Microsoft accounts (for work or school accounts too), or Personal Microsoft accounts only for personal mailboxes.': 'Llama a la aplicación DS Bot Mail y elige Cuentas en cualquier directorio organizacional y cuentas personales de Microsoft (también para cuentas laborales o escolares), o solo Cuentas personales de Microsoft si solo usarás buzones personales.',
   'Under Redirect URI choose Mobile and desktop applications and enter http://localhost.': 'En URI de redirección elige Aplicaciones móviles y de escritorio e introduce http://localhost.',
   'Copy the Application (client) ID from the app overview.': 'Copia el Id. de aplicación (cliente) desde la descripción general de la aplicación.',
   'Paste that Client ID below. It is the public app identifier, not a client secret or your mailbox password.': 'Pega ese Client ID abajo. Es el identificador público de la aplicación, no un secreto de cliente ni la contraseña de tu buzón.',

@@ -931,7 +931,8 @@ test('unconfigured Outlook shows guided Microsoft setup instead of calling the h
   assert.match(text, /Set up Microsoft access/)
   assert.match(text, /New registration/)
   assert.match(text, /DS Bot Mail/)
-  assert.match(text, /Personal Microsoft accounts/)
+  assert.match(text, /Accounts in any organizational directory and personal Microsoft accounts/)
+  assert.match(text, /work or school accounts/)
   assert.match(text, /Mobile and desktop applications/)
   assert.match(text, /http:\/\/localhost/)
   assert.match(text, /Application \(client\) ID/)
@@ -997,6 +998,31 @@ test('invalid or empty Microsoft Client IDs are rejected in the form without cal
     const alert = collect(n => n.props?.role === 'alert')[0]
     assert.ok(alert, `${label} shows an error`)
     assert.match(flatten(alert).join(''), /Application \(client\) ID/)
+  }
+})
+
+test('a save that leaves Microsoft unready shows the error without an unhandled rejection', async () => {
+  const actions = { mailMicrosoftConfigure: () => Promise.resolve({ microsoft: false }) }
+  props = { mail: { accounts: [], microsoft: false }, actions }
+  slots.length = 0
+  const unhandled = []
+  const onUnhandled = reason => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    render()
+    click('Connect')
+    click('Outlook')
+    fill('Application (client) ID', '12345678-1234-1234-1234-123456789abc')
+    click('Save Client ID')
+    await flush()
+    await flush()
+    const alert = collect(n => n.props?.role === 'alert')[0]
+    assert.ok(alert, 'the not-ready error is shown')
+    assert.match(flatten(alert).join(''), /Microsoft sign-in is not set up yet/)
+    assert.match(flatten(concrete).join(''), /New registration/, 'the setup panel stays open')
+    assert.equal(unhandled.length, 0, 'no unhandled rejection')
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
   }
 })
 

@@ -3,7 +3,7 @@
 export const ZH = {
   'Set up Microsoft access': '设置 Microsoft 访问权限',
   'Open Microsoft Entra admin center → App registrations → New registration.': '打开 Microsoft Entra 管理中心 → 应用注册 → 新注册。',
-  'Name the app DS Bot Mail and choose Personal Microsoft accounts.': '将应用命名为 DS Bot Mail，并选择个人 Microsoft 账户。',
+  'Name the app DS Bot Mail and choose Accounts in any organizational directory and personal Microsoft accounts (for work or school accounts too), or Personal Microsoft accounts only for personal mailboxes.': '将应用命名为 DS Bot Mail，选择“任何组织目录中的账户和个人 Microsoft 账户”（以便也支持工作或学校账户），或仅在只使用个人邮箱时选择“仅个人 Microsoft 账户”。',
   'Under Redirect URI choose Mobile and desktop applications and enter http://localhost.': '在重定向 URI 下选择移动与桌面应用程序，并填写 http://localhost。',
   'Copy the Application (client) ID from the app overview.': '从应用概述页复制应用程序（客户端）ID。',
   'Paste that Client ID below. It is the public app identifier, not a client secret or your mailbox password.': '将客户端 ID 粘贴到下方。它是应用的公开标识符，不是客户端密钥或邮箱密码。',

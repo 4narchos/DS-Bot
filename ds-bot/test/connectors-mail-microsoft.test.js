@@ -192,6 +192,24 @@ test('read with thread lists conversation messages oldest first without duplicat
   assert.equal(messages.filter(m => m.uid === 'm2').length, 1)
 })
 
+test('read with thread keeps the requested message in a conversation longer than 50 messages', async () => {
+  const all = Array.from({ length: 60 }, (_, index) => graphMessage({
+    id: `m${index}`,
+    receivedDateTime: new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString(),
+  }))
+  const main = all[59]
+  const firstPage = all.slice(0, 50)
+  const { session } = sessionOf((entry) => {
+    if (entry.url.includes('/messages?')) return Response.json({ value: firstPage })
+    const id = entry.url.match(/\/messages\/([^?]+)/)?.[1]
+    return Response.json(all.find(m => m.id === id))
+  })
+  const { messages } = await session.read({ uid: main.id, thread: true })
+  assert.equal(messages.length, 50)
+  assert.ok(messages.some(m => m.uid === main.id), 'the requested message is included')
+  assert.equal(messages.at(-1).uid, main.id, 'messages stay ordered oldest first')
+})
+
 test('saveAttachment writes the raw bytes of the chosen attachment', async () => {
   const bytes = Buffer.from([0, 255, 65])
   const { session, calls } = sessionOf((entry) => {
@@ -268,6 +286,36 @@ test('a GET 429 waits for Retry-After and retries, bounded', async () => {
   const always = sessionOf(() => new Response(null, { status: 429, headers: { 'retry-after': '0' } }))
   await assert.rejects(always.session.search({ subject: 'Hola' }), /Microsoft Graph answered 429/)
   assert.equal(always.calls.length, 4)
+})
+
+test('closing while a 429 response body is cancelling leaves no unhandled rejection', async () => {
+  const releaseCancel = Promise.withResolvers()
+  let cancelStarted
+  const cancellation = new Promise(resolve => { cancelStarted = resolve })
+  const session = connectMicrosoft(account, {
+    token: () => 'access-1',
+    fetch: async () => ({
+      status: 429,
+      ok: false,
+      headers: new Headers({ 'retry-after': '0' }),
+      body: { cancel: () => { cancelStarted(); return releaseCancel.promise } },
+    }),
+  })
+  const unhandled = []
+  const onUnhandled = reason => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const pending = session.search({ subject: 'Hola' })
+    await cancellation
+    await session.close()
+    releaseCancel.resolve()
+    await assert.rejects(pending, error => error.code === 'bot/mail-closed')
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(unhandled, [])
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
 })
 
 test('a POST 429 is not retried', async () => {

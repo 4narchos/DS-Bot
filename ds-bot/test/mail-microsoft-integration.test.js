@@ -54,7 +54,7 @@ function makeHome() {
   return home
 }
 
-async function setup(t, makeFetch) {
+async function setup(t, makeFetch, mailConfig = {}) {
   const oldId = process.env.DS_BOT_MICROSOFT_OAUTH_CLIENT_ID
   const oldSecret = process.env.DS_BOT_MICROSOFT_OAUTH_CLIENT_SECRET
   process.env.DS_BOT_MICROSOFT_OAUTH_CLIENT_ID = 'ms-client'
@@ -69,7 +69,7 @@ async function setup(t, makeFetch) {
   const home = makeHome()
   const calls = []
   const mailFetch = makeFetch(calls)
-  const rt = createRuntime(ctx, { home, github: false, mail: { fetch: mailFetch } })
+  const rt = createRuntime(ctx, { home, github: false, mail: { fetch: mailFetch, ...mailConfig } })
   t.after(async () => {
     await ctx.dispose()
     rmSync(home, { recursive: true, force: true })
@@ -173,4 +173,37 @@ test('a Graph error surfaces as a failed mail_send', async (t) => {
   await rt.connectorEndpoint('mail-send-answer', { requestId: request.id, choice: 'send' })
   assert.equal(request.status, 'failed')
   assert.ok(request.error, 'the failure reason is recorded on the card')
+})
+
+test('mail_send and mail_draft use the injected MailComposer for Outlook accounts', async (t) => {
+  const composed = []
+  const raw = 'Subject: Injected\r\n\r\ninjected body'
+  class InjectedMailComposer {
+    constructor(message) { composed.push(message) }
+    compile() { return { build: async () => Buffer.from(raw) } }
+  }
+  const { rt, calls } = await setup(t, (calls) => async (url, init = {}) => {
+    const href = String(url)
+    const headers = new Headers(init.headers ?? {})
+    calls.push({ url: href, method: init.method ?? 'GET', authorization: headers.get('authorization'), body: init.body })
+    if (href === 'https://graph.microsoft.com/v1.0/me/messages' && init.method === 'POST') return json({ id: 'draft-1' }, 201)
+    if (href === 'https://graph.microsoft.com/v1.0/me/sendMail' && init.method === 'POST') return new Response(null, { status: 202 })
+    return notFound()
+  }, { modules: { MailComposer: InjectedMailComposer } })
+
+  const draft = await tool(rt, 'mail_draft').execute({ to: 'alice@example.test', subject: 'Draft', body: 'Draft body' }, exec('d1'))
+  assert.match(String(draft), /Draft saved/)
+  const draftCall = calls.find(call => call.url === 'https://graph.microsoft.com/v1.0/me/messages' && call.method === 'POST')
+  assert.ok(draftCall, 'draft posts MIME to /me/messages')
+  assert.equal(Buffer.from(String(draftCall.body), 'base64').toString('utf8'), raw)
+
+  await tool(rt, 'mail_send').execute({ to: 'alice@example.test', subject: 'Hello', body: 'Body text' }, exec('d2'))
+  const request = rt.state.mailRequests.m1.at(-1)
+  await rt.connectorEndpoint('mail-send-answer', { requestId: request.id, choice: 'send' })
+  const sendCall = calls.find(call => call.url === 'https://graph.microsoft.com/v1.0/me/sendMail')
+  assert.ok(sendCall, 'send posts MIME to /me/sendMail')
+  assert.equal(Buffer.from(String(sendCall.body), 'base64').toString('utf8'), raw)
+  assert.equal(composed.length, 2, 'both messages used the injected MailComposer')
+  assert.equal(composed[0].subject, 'Draft')
+  assert.equal(composed[1].subject, 'Hello')
 })

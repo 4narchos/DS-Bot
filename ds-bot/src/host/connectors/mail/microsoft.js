@@ -135,6 +135,7 @@ export function connectMicrosoft(account, deps = {}) {
     signal?.throwIfAborted?.()
   }
   const awaitOpen = async (promise, signal) => {
+    promise.catch(() => {})
     ensureOpen(signal)
     const combined = signal ? AbortSignal.any([closeController.signal, signal]) : closeController.signal
     let onAbort
@@ -142,7 +143,6 @@ export function connectMicrosoft(account, deps = {}) {
       onAbort = () => reject(closed || closeController.signal.aborted ? closeError() : combined.reason)
       combined.addEventListener('abort', onAbort, { once: true })
     })
-    promise.catch(() => {})
     try {
       const value = await Promise.race([promise, aborted])
       ensureOpen(signal)
@@ -176,6 +176,7 @@ export function connectMicrosoft(account, deps = {}) {
     if (response.status === 429 && method === 'GET' && rateRetries < MAX_429_RETRIES) {
       const delay = retryAfterMs(response.headers?.get?.('retry-after'))
       await response.body?.cancel?.().catch(() => {})
+      ensureOpen(fetchInit.signal)
       const waitSignal = AbortSignal.any([...(fetchInit.signal ? [fetchInit.signal] : []), closeController.signal])
       await awaitOpen(waitMs(delay, waitSignal), fetchInit.signal)
       return request(path, init, { ...state, rateRetries: rateRetries + 1 })
@@ -284,9 +285,11 @@ export function connectMicrosoft(account, deps = {}) {
       for (const m of Array.isArray(body.value) ? body.value : []) {
         if (typeof m.id === 'string' && !ids.includes(m.id)) ids.push(m.id)
       }
-      if (!ids.includes(main.uid)) ids.push(main.uid)
+      // Reserve a slot for the requested message so a conversation longer than
+      // the 50-message cap still returns the message the caller asked for.
+      const list = (ids.includes(main.uid) ? ids : [main.uid, ...ids]).slice(0, 50)
       const messages = []
-      for (const id of ids.slice(0, 50)) messages.push(id === main.uid ? main : await fetchFull(id))
+      for (const id of list) messages.push(id === main.uid ? main : await fetchFull(id))
       messages.sort((a, b) => String(a.date).localeCompare(String(b.date)))
       return { messages }
     },

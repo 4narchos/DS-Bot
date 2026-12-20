@@ -631,7 +631,7 @@ const MICROSOFT_CLIENT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}
 const MICROSOFT_ENTRA_URL = 'https://entra.microsoft.com'
 const MICROSOFT_SETUP_STEPS = [
   'Open Microsoft Entra admin center → App registrations → New registration.',
-  'Name the app DS Bot Mail and choose Personal Microsoft accounts.',
+  'Name the app DS Bot Mail and choose Accounts in any organizational directory and personal Microsoft accounts (for work or school accounts too), or Personal Microsoft accounts only for personal mailboxes.',
   'Under Redirect URI choose Mobile and desktop applications and enter http://localhost.',
   'Copy the Application (client) ID from the app overview.',
   'Paste that Client ID below. It is the public app identifier, not a client secret or your mailbox password.',
@@ -664,9 +664,11 @@ function MailForm({ mail, actions, onClose }) {
       setError({ message: t('Enter a valid Application (client) ID. It looks like a GUID with letters, digits, and hyphens.'), code: 'local', provider: chosen })
       return
     }
-    go(() => actions.mailMicrosoftConfigure({ clientId: clientIdText }), (view) => {
+    go(() => actions.mailMicrosoftConfigure({ clientId: clientIdText }).then((view) => {
       const ready = view?.microsoft ?? view?.mail?.microsoft
       if (ready === false) throw new Error(t('Microsoft sign-in is not set up yet. Enter the Application (client) ID above.'))
+      return view
+    }), () => {
       setMicrosoftConfigured(true)
       setClientId('')
       setSetupNote('Microsoft sign-in is ready. Press Sign in with Microsoft to continue.')

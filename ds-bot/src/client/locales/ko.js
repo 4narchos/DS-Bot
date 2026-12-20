@@ -3,7 +3,7 @@
 export const KO = {
   'Set up Microsoft access': 'Microsoft 액세스 설정',
   'Open Microsoft Entra admin center → App registrations → New registration.': 'Microsoft Entra 관리 센터를 열고 앱 등록 → 새 등록을 선택합니다.',
-  'Name the app DS Bot Mail and choose Personal Microsoft accounts.': '앱 이름을 DS Bot Mail로 정하고 개인 Microsoft 계정을 선택합니다.',
+  'Name the app DS Bot Mail and choose Accounts in any organizational directory and personal Microsoft accounts (for work or school accounts too), or Personal Microsoft accounts only for personal mailboxes.': '앱 이름을 DS Bot Mail로 정하고, 회사 또는 학교 계정도 지원하려면 [모든 조직 디렉터리의 계정 및 개인 Microsoft 계정]을, 개인 사서함만 사용한다면 [개인 Microsoft 계정만]을 선택합니다.',
   'Under Redirect URI choose Mobile and desktop applications and enter http://localhost.': '리디렉션 URI에서 모바일 및 데스크톱 애플리케이션을 선택하고 http://localhost를 입력합니다.',
   'Copy the Application (client) ID from the app overview.': '앱 개요에서 애플리케이션(클라이언트) ID를 복사합니다.',
   'Paste that Client ID below. It is the public app identifier, not a client secret or your mailbox password.': '그 클라이언트 ID를 아래에 붙여 넣습니다. 앱의 공개 식별자이며 클라이언트 비밀번호나 사서함 비밀번호가 아닙니다.',

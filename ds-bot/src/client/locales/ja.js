@@ -3,7 +3,7 @@
 export const JA = {
   'Set up Microsoft access': 'Microsoft アクセスを設定',
   'Open Microsoft Entra admin center → App registrations → New registration.': 'Microsoft Entra 管理センターを開き、アプリの登録 → 新規登録 を選びます。',
-  'Name the app DS Bot Mail and choose Personal Microsoft accounts.': 'アプリ名を DS Bot Mail にし、個人用 Microsoft アカウント を選びます。',
+  'Name the app DS Bot Mail and choose Accounts in any organizational directory and personal Microsoft accounts (for work or school accounts too), or Personal Microsoft accounts only for personal mailboxes.': 'アプリ名を DS Bot Mail にし、仕事用または学校用アカウントも使う場合は [任意の組織ディレクトリ内のアカウントと個人用 Microsoft アカウント] を、個人用メールボックスだけなら [個人用 Microsoft アカウントのみ] を選びます。',
   'Under Redirect URI choose Mobile and desktop applications and enter http://localhost.': 'リダイレクト URI でモバイルとデスクトップのアプリケーション を選び、http://localhost と入力します。',
   'Copy the Application (client) ID from the app overview.': 'アプリの概要からアプリケーション (クライアント) ID をコピーします。',
   'Paste that Client ID below. It is the public app identifier, not a client secret or your mailbox password.': 'そのクライアント ID を下に貼り付けます。アプリの公開識別子であり、クライアント シークレットやメールボックスのパスワードではありません。',

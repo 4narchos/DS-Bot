@@ -8,7 +8,7 @@ DS Bot talks to Microsoft through one public app registration that you own. The 
 
 1. Open **Settings → Connectors → Mailbox**, choose **Outlook** (or type a Hotmail, Outlook, Live, or MSN address), and press **Set up Microsoft access**.
 2. In the [Microsoft Entra admin center](https://entra.microsoft.com), go to **App registrations** → **New registration**.
-3. Name it **DS Bot Mail** and choose **Personal Microsoft accounts** (or the option that includes personal accounts if you also need work/school).
+3. Name it **DS Bot Mail** and choose **Accounts in any organizational directory and personal Microsoft accounts** if you need work/school mailboxes too (or **Personal Microsoft accounts only** for personal mailboxes).
 4. Under **Redirect URI**, choose **Mobile and desktop applications** and enter `http://localhost`. Do not use the Web platform. Microsoft matches the dynamic loopback port for `localhost`, and DS Bot answers on `http://localhost:<port>/callback`.
 5. Copy the **Application (client) ID** from the app's Overview page, paste it into **Application (client) ID** in the guided setup, and press **Save Client ID**.
 6. Press **Sign in with Microsoft** and finish in the browser. No restart is needed: the ID is saved in DS Bot's Secrets vault and the host reads it immediately.

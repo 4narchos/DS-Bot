@@ -391,6 +391,7 @@ export function install(rt, host) {
           ? connectMicrosoft(account, {
             token,
             fetch: rt.config.mail?.fetch,
+            modules: rt.config.mail?.modules,
             signal: disposeController.signal,
             refresh: () => refreshOAuth(accounts()[key] ?? account, 'microsoft'),
           })

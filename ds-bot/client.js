@@ -51,7 +51,7 @@ var init_zh = __esm({
     ZH = {
       "Set up Microsoft access": "设置 Microsoft 访问权限",
       "Open Microsoft Entra admin center → App registrations → New registration.": "打开 Microsoft Entra 管理中心 → 应用注册 → 新注册。",
-      "Name the app DS Bot Mail and choose Personal Microsoft accounts.": "将应用命名为 DS Bot Mail，并选择个人 Microsoft 账户。",
+      "Name the app DS Bot Mail and choose Accounts in any organizational directory and personal Microsoft accounts (for work or school accounts too), or Personal Microsoft accounts only for personal mailboxes.": "将应用命名为 DS Bot Mail，选择“任何组织目录中的账户和个人 Microsoft 账户”（以便也支持工作或学校账户），或仅在只使用个人邮箱时选择“仅个人 Microsoft 账户”。",
       "Under Redirect URI choose Mobile and desktop applications and enter http://localhost.": "在重定向 URI 下选择移动与桌面应用程序，并填写 http://localhost。",
       "Copy the Application (client) ID from the app overview.": "从应用概述页复制应用程序（客户端）ID。",
       "Paste that Client ID below. It is the public app identifier, not a client secret or your mailbox password.": "将客户端 ID 粘贴到下方。它是应用的公开标识符，不是客户端密钥或邮箱密码。",
@@ -4207,7 +4207,7 @@ var init_ja = __esm({
     JA = {
       "Set up Microsoft access": "Microsoft アクセスを設定",
       "Open Microsoft Entra admin center → App registrations → New registration.": "Microsoft Entra 管理センターを開き、アプリの登録 → 新規登録 を選びます。",
-      "Name the app DS Bot Mail and choose Personal Microsoft accounts.": "アプリ名を DS Bot Mail にし、個人用 Microsoft アカウント を選びます。",
+      "Name the app DS Bot Mail and choose Accounts in any organizational directory and personal Microsoft accounts (for work or school accounts too), or Personal Microsoft accounts only for personal mailboxes.": "アプリ名を DS Bot Mail にし、仕事用または学校用アカウントも使う場合は [任意の組織ディレクトリ内のアカウントと個人用 Microsoft アカウント] を、個人用メールボックスだけなら [個人用 Microsoft アカウントのみ] を選びます。",
       "Under Redirect URI choose Mobile and desktop applications and enter http://localhost.": "リダイレクト URI でモバイルとデスクトップのアプリケーション を選び、http://localhost と入力します。",
       "Copy the Application (client) ID from the app overview.": "アプリの概要からアプリケーション (クライアント) ID をコピーします。",
       "Paste that Client ID below. It is the public app identifier, not a client secret or your mailbox password.": "そのクライアント ID を下に貼り付けます。アプリの公開識別子であり、クライアント シークレットやメールボックスのパスワードではありません。",
@@ -8800,7 +8800,7 @@ var init_ko = __esm({
     KO = {
       "Set up Microsoft access": "Microsoft 액세스 설정",
       "Open Microsoft Entra admin center → App registrations → New registration.": "Microsoft Entra 관리 센터를 열고 앱 등록 → 새 등록을 선택합니다.",
-      "Name the app DS Bot Mail and choose Personal Microsoft accounts.": "앱 이름을 DS Bot Mail로 정하고 개인 Microsoft 계정을 선택합니다.",
+      "Name the app DS Bot Mail and choose Accounts in any organizational directory and personal Microsoft accounts (for work or school accounts too), or Personal Microsoft accounts only for personal mailboxes.": "앱 이름을 DS Bot Mail로 정하고, 회사 또는 학교 계정도 지원하려면 [모든 조직 디렉터리의 계정 및 개인 Microsoft 계정]을, 개인 사서함만 사용한다면 [개인 Microsoft 계정만]을 선택합니다.",
       "Under Redirect URI choose Mobile and desktop applications and enter http://localhost.": "리디렉션 URI에서 모바일 및 데스크톱 애플리케이션을 선택하고 http://localhost를 입력합니다.",
       "Copy the Application (client) ID from the app overview.": "앱 개요에서 애플리케이션(클라이언트) ID를 복사합니다.",
       "Paste that Client ID below. It is the public app identifier, not a client secret or your mailbox password.": "그 클라이언트 ID를 아래에 붙여 넣습니다. 앱의 공개 식별자이며 클라이언트 비밀번호나 사서함 비밀번호가 아닙니다.",
@@ -13438,7 +13438,7 @@ var init_es = __esm({
     ES = {
       "Set up Microsoft access": "Configurar acceso a Microsoft",
       "Open Microsoft Entra admin center → App registrations → New registration.": "Abre el centro de administración de Microsoft Entra → Registros de aplicaciones → Nuevo registro.",
-      "Name the app DS Bot Mail and choose Personal Microsoft accounts.": "Llama a la aplicación DS Bot Mail y elige Cuentas personales de Microsoft.",
+      "Name the app DS Bot Mail and choose Accounts in any organizational directory and personal Microsoft accounts (for work or school accounts too), or Personal Microsoft accounts only for personal mailboxes.": "Llama a la aplicación DS Bot Mail y elige Cuentas en cualquier directorio organizacional y cuentas personales de Microsoft (también para cuentas laborales o escolares), o solo Cuentas personales de Microsoft si solo usarás buzones personales.",
       "Under Redirect URI choose Mobile and desktop applications and enter http://localhost.": "En URI de redirección elige Aplicaciones móviles y de escritorio e introduce http://localhost.",
       "Copy the Application (client) ID from the app overview.": "Copia el Id. de aplicación (cliente) desde la descripción general de la aplicación.",
       "Paste that Client ID below. It is the public app identifier, not a client secret or your mailbox password.": "Pega ese Client ID abajo. Es el identificador público de la aplicación, no un secreto de cliente ni la contraseña de tu buzón.",
@@ -18076,7 +18076,7 @@ var init_fr = __esm({
     FR = {
       "Set up Microsoft access": "Configurer l’accès à Microsoft",
       "Open Microsoft Entra admin center → App registrations → New registration.": "Ouvrez le centre d’administration Microsoft Entra → Inscriptions d’applications → Nouvelle inscription.",
-      "Name the app DS Bot Mail and choose Personal Microsoft accounts.": "Nommez l’application DS Bot Mail et choisissez Comptes Microsoft personnels.",
+      "Name the app DS Bot Mail and choose Accounts in any organizational directory and personal Microsoft accounts (for work or school accounts too), or Personal Microsoft accounts only for personal mailboxes.": "Nommez l’application DS Bot Mail et choisissez Comptes dans n’importe quel annuaire organisationnel et comptes Microsoft personnels (aussi pour les comptes professionnels ou scolaires), ou Comptes Microsoft personnels uniquement pour les boîtes personnelles.",
       "Under Redirect URI choose Mobile and desktop applications and enter http://localhost.": "Sous URI de redirection, choisissez Applications mobiles et de bureau et saisissez http://localhost.",
       "Copy the Application (client) ID from the app overview.": "Copiez l’ID d’application (client) depuis la vue d’ensemble de l’application.",
       "Paste that Client ID below. It is the public app identifier, not a client secret or your mailbox password.": "Collez cet ID client ci-dessous. C’est l’identifiant public de l’application, pas un secret client ni le mot de passe de votre boîte aux lettres.",
@@ -22669,7 +22669,7 @@ var init_de = __esm({
     DE = {
       "Set up Microsoft access": "Microsoft-Zugriff einrichten",
       "Open Microsoft Entra admin center → App registrations → New registration.": "Öffnen Sie das Microsoft Entra Admin Center → App-Registrierungen → Neue Registrierung.",
-      "Name the app DS Bot Mail and choose Personal Microsoft accounts.": "Benennen Sie die App DS Bot Mail und wählen Sie Persönliche Microsoft-Konten.",
+      "Name the app DS Bot Mail and choose Accounts in any organizational directory and personal Microsoft accounts (for work or school accounts too), or Personal Microsoft accounts only for personal mailboxes.": "Benennen Sie die App DS Bot Mail und wählen Sie Konten in beliebigem Organisationsverzeichnis und persönliche Microsoft-Konten (auch für Arbeits- oder Schulkonten) bzw. nur Persönliche Microsoft-Konten für private Postfächer.",
       "Under Redirect URI choose Mobile and desktop applications and enter http://localhost.": "Wählen Sie unter Umleitungs-URI Mobile und Desktopanwendungen und geben Sie http://localhost ein.",
       "Copy the Application (client) ID from the app overview.": "Kopieren Sie die Anwendungs-ID (Client-ID) aus der App-Übersicht.",
       "Paste that Client ID below. It is the public app identifier, not a client secret or your mailbox password.": "Fügen Sie diese Client-ID unten ein. Sie ist die öffentliche App-Kennung, kein Clientgeheimnis und kein Postfachkennwort.",
@@ -75117,7 +75117,7 @@ var MICROSOFT_CLIENT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[
 var MICROSOFT_ENTRA_URL = "https://entra.microsoft.com";
 var MICROSOFT_SETUP_STEPS = [
   "Open Microsoft Entra admin center → App registrations → New registration.",
-  "Name the app DS Bot Mail and choose Personal Microsoft accounts.",
+  "Name the app DS Bot Mail and choose Accounts in any organizational directory and personal Microsoft accounts (for work or school accounts too), or Personal Microsoft accounts only for personal mailboxes.",
   "Under Redirect URI choose Mobile and desktop applications and enter http://localhost.",
   "Copy the Application (client) ID from the app overview.",
   "Paste that Client ID below. It is the public app identifier, not a client secret or your mailbox password."
@@ -75149,9 +75149,11 @@ function MailForm({ mail, actions, onClose }) {
       setError({ message: t("Enter a valid Application (client) ID. It looks like a GUID with letters, digits, and hyphens."), code: "local", provider: chosen });
       return;
     }
-    go(() => actions.mailMicrosoftConfigure({ clientId: clientIdText }), (view) => {
+    go(() => actions.mailMicrosoftConfigure({ clientId: clientIdText }).then((view) => {
       const ready = view?.microsoft ?? view?.mail?.microsoft;
       if (ready === false) throw new Error(t("Microsoft sign-in is not set up yet. Enter the Application (client) ID above."));
+      return view;
+    }), () => {
       setMicrosoftConfigured(true);
       setClientId("");
       setSetupNote("Microsoft sign-in is ready. Press Sign in with Microsoft to continue.");
