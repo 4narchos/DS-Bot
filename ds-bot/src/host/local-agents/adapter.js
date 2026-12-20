@@ -997,6 +997,8 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.pendingAttempt = undefined
         const hadFlushed = live.flushedContext !== undefined
         live.turnConfirmed = true
+        delete live.handedBefore
+        delete live.promptHashBefore
         live.flushedContext = undefined
         if (hadFlushed) {
           live.contextDirty = false
@@ -1625,7 +1627,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           this.rollbackUnread(live, live.sessionId)
           this.stashCarriedState(live)
           live.pendingStaleCloseError = staleError
-        } else if (live.state === 'idle' && live.pending.size === 0 && (live.openingSession !== undefined || (live.openingCount ?? 0) > 0)) {
+        } else if (live.state === 'idle' && live.pending.size === 0 && ((live.activeStreams ?? 0) > 0 || live.openingSession !== undefined || (live.openingCount ?? 0) > 0)) {
           // Close stale idle sessions that are actively opening right away instead
           // of deferring behind another session's slow closeLive() in secretsChanged().
           const staleOpenError = Object.assign(
@@ -1677,7 +1679,7 @@ export class LocalAgentAdapter extends LlmAdapter {
               live.pendingStaleCloseError = undefined
               closing.push(this.closeLive(live, { idle: true, releaseMcp: true, retainOnUnloadFailure: false, error: staleError }).catch(() => {}))
             } else if (live.state === 'idle' && live.pending.size === 0) {
-              const staleOpenError = (live.openingSession !== undefined || (live.openingCount ?? 0) > 0)
+              const staleOpenError = ((live.activeStreams ?? 0) > 0 || live.openingSession !== undefined || (live.openingCount ?? 0) > 0)
                 ? Object.assign(new LlmError('secret access changed while opening session', 'LOCAL_AGENT_EXIT'), { secretsStaleRetry: true })
                 : undefined
               closing.push(this.closeLive(live, {
@@ -2435,6 +2437,10 @@ export class LocalAgentAdapter extends LlmAdapter {
       // A new CLI session gets its instructions in the open args or the replay;
       // the "updated" line is only for a session that saw older ones.
       if (instructions !== undefined && !startedFreshCli && expectedPromptHash !== promptHash) {
+        if (live.dead || this.hasStaleSecrets(live)) {
+          if (!live.dead) live.secretsStale = true
+          throw toLlmError(live.closeFailure?.error ?? Object.assign(new LlmError('secret access changed before prompt dispatch', 'LOCAL_AGENT_EXIT'), { secretsStaleRetry: true }), live)
+        }
         const updated = `Updated team instructions (replace earlier ones):\n\n${instructions}`
         if (live.spec.kind === 'codex') {
           const result = await live.engine.instruct?.(live.engineSession, updated)
@@ -2830,6 +2836,8 @@ export class LocalAgentAdapter extends LlmAdapter {
             onDispatch?.()
             const hadFlushed = live.flushedContext !== undefined
             live.turnConfirmed = true
+            delete live.handedBefore
+            delete live.promptHashBefore
             live.flushedContext = undefined
             if (hadFlushed) {
           live.contextDirty = false
@@ -2964,6 +2972,8 @@ export class LocalAgentAdapter extends LlmAdapter {
             if (live.dead || live.stopped || signal?.aborted || live.activeTurnToken !== turnToken) return
             const hadFlushed = live.flushedContext !== undefined
             live.turnConfirmed = true
+            delete live.handedBefore
+            delete live.promptHashBefore
             live.dispatched = true
             live.flushedContext = undefined
             if (turnId !== undefined) live.turnTag = turnId
@@ -3115,7 +3125,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         const handedOnWire = hasWireAttempt(freshLive) || freshLive.turnConfirmed
         const startedTurn = sendOutcome?.started === true
           && freshLive.state === 'running'
-          && !freshLive.secretsStale
+          && (!freshLive.secretsStale || handedOnWire)
           && freshLive.closeFailure === undefined
           && freshLive.staleRecovery === undefined
           && freshLive.pendingStaleCloseError === undefined
@@ -4292,6 +4302,8 @@ export class LocalAgentAdapter extends LlmAdapter {
           void pendingId.then((id) => {
             if (id === undefined || live.dead) return
             live.turnConfirmed = true
+            delete live.handedBefore
+            delete live.promptHashBefore
             live.flushedContext = undefined
             live.cliSessionId = id
             live.forkFrom = false

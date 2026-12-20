@@ -4056,3 +4056,338 @@ test('PR4188 R2 P1-3: reopenStaleLive() joining an already-running ACP live keep
   runningF.push({ type: 'done', reason: 'end_turn' })
   await drainP
 })
+
+test('PR4188 R3 P1-1: reopenStaleLive() keeps rest queued and marks first handed when secretsChanged() fires AFTER wire dispatch', async (t) => {
+  let version = 'v2'
+  let releaseAfterWire
+  const wireSent = Promise.withResolvers()
+  const dispatched = []
+  const savedRecords = { 's-post-wire': { route: 'local-claude-code', cliSessionId: 'cli-0' } }
+  const adapter = new LocalAgentAdapter({
+    rt: { warn: () => {} },
+    customAgents: () => [],
+    findExecutable: p => p,
+    secretEnvForSession: () => ({ DSH_SECRET_ENV_PROBE: version }),
+    spawnEngine: () => ({
+      open: async (_sid, args) => ({
+        cliSessionId: `cli-${args.env?.DSH_SECRET_ENV_PROBE ?? 'none'}`,
+        resumed: true,
+        ver: args.env?.DSH_SECRET_ENV_PROBE ?? 'none',
+        next: () => new Promise(() => {}),
+      }),
+      prompt: async (session, blocks, opts) => {
+        const text = blocks.filter(b => b.type === 'text').map(b => b.text).join('\n')
+        opts.beforeDispatch?.(true)
+        opts.onDispatch?.()
+        dispatched.push({ ver: session.ver, text })
+        if (session.ver === 'v2') {
+          // Pause AFTER wire dispatch so secretsChanged() marks freshLive.secretsStale = true
+          // before sendInput() resolves.
+          wireSent.resolve()
+          await new Promise((resolve) => { releaseAfterWire = resolve })
+        }
+        queueMicrotask(() => {
+          const live = adapter.live.get('s-post-wire')
+          if (live?.engineSession === session && !live.dead) {
+            live.push({ type: 'text', text: `ok:${text}` })
+            live.push({ type: 'done', reason: 'stop' })
+          }
+        })
+        return `turn-${dispatched.length}`
+      },
+      cancel: () => {},
+      closeSession: async () => {},
+      forget: () => {},
+      close: async () => {},
+    }),
+    record: sid => savedRecords[sid],
+    saveRecord: (sid, rec) => { savedRecords[sid] = rec },
+    presetFor: () => 'workspace-write',
+    reviewFor: () => false,
+    cwdFor: async () => tmpdir(),
+    probeCwd: () => tmpdir(),
+    toolsFor: () => [],
+  })
+  t.after(() => adapter.dispose())
+
+  const staleLive = adapter.createLive({
+    sessionId: 's-post-wire',
+    route: 'local-claude-code',
+    spec: ENGINES['local-claude-code'],
+    engine: adapter.deps.spawnEngine('claude', 'local-claude-code', ENGINES['local-claude-code']),
+    secrets: { DSH_SECRET_ENV_PROBE: 'v1' },
+    record: { route: 'local-claude-code', cliSessionId: 'cli-0' },
+    effectivePreset: 'workspace-write',
+    model: 'default',
+  })
+  staleLive._registered = true
+  staleLive.state = 'running'
+  staleLive.secretsStale = true
+  staleLive.engineSession = { cliSessionId: 'cli-0', ver: 'v1', next: () => new Promise(() => {}) }
+  staleLive.queue.push(
+    { blocks: [{ type: 'text', text: 'item-1' }], delivery: { id: 'd1' } },
+    { blocks: [{ type: 'text', text: 'item-2' }], delivery: { id: 'd2' } },
+    { blocks: [{ type: 'text', text: 'item-3' }], delivery: { id: 'd3' } },
+  )
+  adapter.live.set('s-post-wire', staleLive)
+
+  staleLive.push({ type: 'done', reason: 'stop' })
+  const drainP = collect(adapter.drain(staleLive, options('s-post-wire', [], { provider: 'local-claude-code' })))
+  await wireSent.promise
+
+  const v2Live = adapter.live.get('s-post-wire')
+  version = 'v3'
+  const syncP = adapter.secretsChanged()
+  assert.equal(v2Live.secretsStale, true, 'v2 marked stale after wire dispatch')
+  assert.equal(v2Live.dead, false, 'already-dispatched v2 turn stays alive until done')
+  releaseAfterWire()
+
+  const out = await drainP
+  await syncP
+  assert.equal(out.finish?.kind, 'stop')
+  assert.deepEqual(
+    dispatched,
+    [
+      { ver: 'v2', text: 'item-1' },
+      { ver: 'v3', text: 'item-2' },
+      { ver: 'v3', text: 'item-3' },
+    ],
+    'item-1 ran once on v2 and item-2/item-3 were preserved and replayed on v3',
+  )
+  assert.equal(savedRecords['s-post-wire'].handedId, 'd3')
+})
+
+test('PR4188 R3 P1-2: secretsChanged() during renderReplay/renderDelta/instruct retries with secretsStaleRetry and guards instruct()', async (t) => {
+  // Sub-case A: secretsChanged() during async renderDelta image read (even while another session holds syncingSecrets)
+  // synchronously closes live with secretsStaleRetry and retries stream() cleanly.
+  {
+    let grantA = true
+    let versionB = 'v1'
+    let readCallsB = 0
+    let releaseReadB
+    const readBEntered = Promise.withResolvers()
+    let releaseCloseA
+    const closeAEntered = Promise.withResolvers()
+    const openedB = []
+    const savedRecords = {}
+    const adapter = new LocalAgentAdapter({
+      rt: { warn: () => {} },
+      customAgents: () => [],
+      findExecutable: p => p,
+      secretEnvForSession: (sid) => {
+        if (sid === 'sA') return grantA ? { DSH_SECRET_ENV_PROBE: 'a1' } : {}
+        return { DSH_SECRET_ENV_PROBE: versionB }
+      },
+      attachments: {
+        readImage: async () => {
+          if (++readCallsB === 1) {
+            readBEntered.resolve()
+            await new Promise((resolve) => { releaseReadB = resolve })
+          }
+          return { ref: { attachmentId: 'img-1', mediaType: 'image/png' }, data: Buffer.from([1, 2, 3, 4]) }
+        },
+      },
+      spawnEngine: () => ({
+        open: async (sid, args) => {
+          const ver = args.env?.DSH_SECRET_ENV_PROBE ?? 'none'
+          if (sid === 'sB') openedB.push(ver)
+          return { cliSessionId: `cli-${sid}-${ver}`, resumed: true, ver, next: () => new Promise(() => {}) }
+        },
+        prompt: async (session, _blocks, opts) => {
+          opts.beforeDispatch?.(true)
+          opts.onDispatch?.()
+          queueMicrotask(() => {
+            const sid = session.cliSessionId.startsWith('cli-sA-') ? 'sA' : 'sB'
+            const live = adapter.live.get(sid)
+            if (live?.engineSession === session && !live.dead) {
+              live.push({ type: 'text', text: `ver:${session.ver}` })
+              live.push({ type: 'done', reason: 'stop' })
+            }
+          })
+        },
+        cancel: () => {},
+        closeSession: async () => {},
+        forget: (sid) => {
+          if (sid === 'sA') {
+            closeAEntered.resolve()
+            return new Promise((resolve) => { releaseCloseA = resolve })
+          }
+        },
+        close: async () => {},
+      }),
+      record: sid => savedRecords[sid],
+      saveRecord: (sid, rec) => { savedRecords[sid] = rec },
+      presetFor: () => 'workspace-write',
+      reviewFor: () => false,
+      cwdFor: async () => tmpdir(),
+      probeCwd: () => tmpdir(),
+      toolsFor: () => [],
+    })
+    t.after(() => adapter.dispose())
+
+    await collect(adapter.stream(options('sA', [user('a1', 'hi')], { provider: 'local-claude-code' })))
+    await collect(adapter.stream(options('sB', [user('b1', 'hi')], { provider: 'local-claude-code' })))
+
+    grantA = false
+    const syncA = adapter.secretsChanged()
+    await closeAEntered.promise
+
+    const imgMsg = {
+      id: 'b2',
+      role: 'user',
+      content: [{ type: 'image', attachment: { attachmentId: 'img-1', mediaType: 'image/png', bytes: 4 } }],
+      source: { kind: 'user' },
+    }
+    const streamB = collect(adapter.stream(options('sB', [user('b1', 'hi'), imgMsg], { provider: 'local-claude-code' })))
+    await readBEntered.promise
+    const liveB = adapter.live.get('sB')
+    assert.equal(liveB.openingCount, 0)
+    assert.equal(liveB.activeStreams, 1)
+
+    versionB = 'v2'
+    const syncB = adapter.secretsChanged()
+    assert.equal(liveB.dead, true, 'revokeStaleSecretsSync closed idle liveB with activeStreams > 0')
+    assert.equal(liveB.closeFailure?.error?.secretsStaleRetry, true)
+
+    releaseReadB()
+    const outB = await streamB
+    assert.equal(outB.finish?.kind, 'stop')
+    assert.equal(outB.text, 'ver:v2')
+    assert.deepEqual(openedB, ['v1', 'v2'])
+
+    releaseCloseA()
+    await Promise.all([syncA, syncB])
+  }
+
+  // Sub-case B: stale secrets detected right before Codex engine.instruct() skip instruct() and retry cleanly.
+  {
+    let version = 'v1'
+    const instructVersions = []
+    const savedRecords = {}
+    const adapter = new LocalAgentAdapter({
+      rt: { warn: () => {} },
+      customAgents: () => [],
+      findExecutable: p => p,
+      secretEnvForSession: () => ({ DSH_SECRET_ENV_PROBE: version }),
+      spawnEngine: () => ({
+        open: async () => ({
+          threadId: 't-1',
+          resumed: true,
+          ver: version,
+          next: () => new Promise(() => {}),
+        }),
+        instruct: async (session) => {
+          instructVersions.push(session.ver)
+          return { ok: true }
+        },
+        prompt: async (session, _blocks, opts) => {
+          opts.beforeDispatch?.(true)
+          opts.onDispatch?.()
+          queueMicrotask(() => {
+            const live = adapter.live.get('s-codex-inst')
+            if (live?.engineSession === session && !live.dead) {
+              live.push({ type: 'text', text: `ver:${session.ver}` })
+              live.push({ type: 'done', reason: 'stop' })
+            }
+          })
+          return 'turn-1'
+        },
+        cancel: () => {},
+        closeSession: async () => {},
+        forget: () => {},
+        close: async () => {},
+      }),
+      record: sid => savedRecords[sid],
+      saveRecord: (sid, rec) => { savedRecords[sid] = rec },
+      presetFor: () => 'workspace-write',
+      reviewFor: () => false,
+      cwdFor: async () => tmpdir(),
+      probeCwd: () => tmpdir(),
+      toolsFor: () => [],
+    })
+    t.after(() => adapter.dispose())
+
+    await collect(adapter.stream(options('s-codex-inst', [system('s1', 'Rule 1'), user('m1', 'hi')], { provider: 'local-codex-cli' })))
+    // Flip secret and update instructions WITHOUT calling secretsChanged(); openLiveSession on warm live
+    // proceeds to instruct(), which must refuse to call instruct() on the stale process and retry on v2.
+    const origOpen = adapter.openLiveSession.bind(adapter)
+    let flipped = false
+    adapter.openLiveSession = async (...args) => {
+      const res = await origOpen(...args)
+      if (!flipped) {
+        flipped = true
+        version = 'v2'
+      }
+      return res
+    }
+    const out = await collect(adapter.stream(options('s-codex-inst', [system('s1', 'Rule 2'), user('m1', 'hi'), user('m2', 'next')], { provider: 'local-codex-cli' })))
+    assert.equal(out.finish?.kind, 'stop')
+    assert.equal(out.text, 'ver:v2')
+    assert.deepEqual(instructVersions, ['v2'], 'instruct() must never be invoked on the stale v1 Codex session')
+  }
+})
+
+test('PR4188 R3 P1-3: confirming a turn clears handedBefore/promptHashBefore so a later continuation abort never rolls back handedId', async (t) => {
+  let version = 'v1'
+  const savedRecords = {}
+  const adapter = new LocalAgentAdapter({
+    rt: { warn: () => {} },
+    customAgents: () => [],
+    findExecutable: p => p,
+    secretEnvForSession: () => ({ DSH_SECRET_ENV_PROBE: version }),
+    spawnEngine: () => ({
+      open: async () => ({ acpSessionId: 'acp-c', resumed: true, promptSeq: 0, next: () => new Promise(() => {}) }),
+      prompt: async (session, _blocks, opts) => {
+        opts.beforeDispatch?.(true)
+        session.promptSeq += 1
+        opts.onDispatch?.()
+      },
+      cancel: () => {},
+      closeSession: async () => true,
+      forget: () => {},
+      close: async () => {},
+    }),
+    record: sid => savedRecords[sid],
+    saveRecord: (sid, rec) => { savedRecords[sid] = rec },
+    presetFor: () => 'workspace-write',
+    reviewFor: () => false,
+    cwdFor: async () => tmpdir(),
+    probeCwd: () => tmpdir(),
+    toolsFor: () => [],
+  })
+  t.after(() => adapter.dispose())
+
+  const live = adapter.createLive({
+    sessionId: 's-confirm-cursor',
+    route: 'local-antigravity',
+    spec: ENGINES['local-antigravity'],
+    engine: adapter.deps.spawnEngine('acp', 'local-antigravity', ENGINES['local-antigravity']),
+    secrets: { DSH_SECRET_ENV_PROBE: 'v1' },
+    record: { route: 'local-antigravity', handedId: 'msg-0', promptHash: 'hash-0' },
+    effectivePreset: 'workspace-write',
+    model: 'default',
+  })
+  live.engineSession = { acpSessionId: 'acp-c', resumed: true, promptSeq: 1, next: () => new Promise(() => {}) }
+  live.state = 'running'
+  live.dispatched = true
+  live.promptHash = 'hash-1'
+  adapter.markHanded(live, 'msg-1', 'hash-1', 'hash-0')
+  assert.equal(live.handedBefore, 'msg-0')
+  assert.equal(live.promptHashBefore, 'hash-0')
+
+  // Confirm turn via live.push -> handedBefore and promptHashBefore must be cleared immediately.
+  live.push({ type: 'text', text: 'confirmed output' })
+  assert.equal(live.turnConfirmed, true)
+  assert.equal(Object.hasOwn(live, 'handedBefore'), false)
+  assert.equal(Object.hasOwn(live, 'promptHashBefore'), false)
+
+  // Simulate a later fromDrain continuation starting with no delivery and hitting pre-wire secretsChanged().
+  live.state = 'idle'
+  version = 'v2'
+  await adapter.startTurn(live, 'continuation', undefined, undefined, { fromDrain: true })
+  assert.equal(live.turnConfirmed, false)
+  adapter.rollbackUnread(live, 's-confirm-cursor')
+  assert.equal(live.handed, 'msg-1', 'pre-wire continuation abort must NOT roll back already-confirmed msg-1')
+  assert.equal(live.promptHash, 'hash-1', 'pre-wire continuation abort must NOT roll back already-confirmed hash-1')
+  assert.equal(savedRecords['s-confirm-cursor'].handedId, 'msg-1')
+})
