@@ -267,12 +267,12 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
     src: state.src,
     onError: (event) => {
       const cur = previewImageCache.peek(cacheKey)
-      if (cur === state.src) {
+      if (cur === state.src || cur === null) {
         effectReleaseRef.current()
         effectReleaseRef.current = () => {}
-        previewImageCache.delete(cacheKey)
+        if (cur === state.src) previewImageCache.delete(cacheKey)
+        imageSizeCache.delete(cacheKey)
       }
-      if (cur === state.src || cur === null) imageSizeCache.delete(cacheKey)
       props.onError?.(event)
     },
   })
