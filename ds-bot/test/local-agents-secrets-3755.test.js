@@ -1070,7 +1070,12 @@ test('P1-4: revoking secrets mid-open immediately kills hanging dedicated secret
 
     assert.ok(elapsedMs < 5_000, `${provider} (${hangArg}): mid-open revocation completed quickly (${elapsedMs}ms), not waiting for 30s/60s RPC timeout`)
     assert.ok(secretChild.exitCode !== null || secretChild.signalCode !== null, `${provider} (${hangArg}): hanging secret child exited before secretsChanged() resolved`)
+    const engineAfter = adapter.engines.get(provider)
+    assert.equal(engineAfter?.secretWorkers?.size ?? 0, 0, `${provider} (${hangArg}): revoked secret worker was not respawned on retry`)
 
+    // Because openLiveSession() retries on mid-open secretsChanged(), dispose the
+    // adapter to stop the non-secret retry that also hits the fixture's hang flag.
+    await adapter.dispose()
     const outcome = await streamAttempt
     assert.ok(outcome.error, `${provider} (${hangArg}): aborted mid-open stream rejected cleanly`)
   }
@@ -3216,4 +3221,481 @@ test('R6 P2: sendInput checks hasStaleSecrets live before steering and preserves
   assert.equal(remAdapter.hasStaleSecrets(remLive), false)
   custom = []
   assert.equal(remAdapter.hasStaleSecrets(remLive), true, 'removed custom route is treated as stale')
+})
+
+test('PR4188 P1-1: cold shared-ACP sessions with DS Bot secrets succeed for note() and compact() in isolated workers', async (t) => {
+  withHostProbeEnv(t)
+  const records = {}
+  const prepared = []
+  const envBySession = {
+    keeper: {},
+    's-retained': {},
+    's-cold-only': { DSH_SECRET_ENV_PROBE: 'scoped-test-value' },
+  }
+  const adapter = makeAdapter({
+    records,
+    prepareSecretEnvForSession: async (sessionId) => { prepared.push(sessionId) },
+    secretEnvForSession: sessionId => ({ ...envBySession[sessionId] }),
+  })
+  t.after(() => adapter.dispose())
+
+  const probe = async (sessionId, messageId) => {
+    const out = await collect(adapter.stream(options(sessionId, [user(messageId, 'show-shell-env')], { provider: 'local-acp-fake' })))
+    return JSON.parse(out.text)
+  }
+
+  // Warm keeper + s-retained on the shared ACP peer, then idle-close s-retained.
+  const keeper = await probe('keeper', 'm1')
+  const before = await probe('s-retained', 'm1')
+  assert.equal(before.pid, keeper.pid)
+  assert.equal(before.granted, false)
+  const sharedEngine = adapter.live.get('s-retained').engine
+  await adapter.closeLive(adapter.live.get('s-retained'), { idle: true })
+  assert.equal(adapter.live.has('s-retained'), false)
+  assert.equal(sharedEngine.retainedMcps.has('s-retained'), true)
+  const oldRetainedMcp = sharedEngine.retainedMcps.get('s-retained').mcp
+
+  // Grant secret while s-retained is cold -> note() and compact() must prepare secrets,
+  // evict retained MCP, run in an isolated secret worker, and clean up afterwards.
+  envBySession['s-retained'] = { DSH_SECRET_ENV_PROBE: 'scoped-test-value' }
+  prepared.length = 0
+  const noteJson = JSON.parse(await adapter.note('s-retained', 'show-shell-env', AbortSignal.timeout(30_000)))
+  assert.equal(noteJson.granted, true, 'cold shared-ACP note() receives granted secret')
+  assert.equal(noteJson.inherited, false)
+  assert.notEqual(noteJson.pid, keeper.pid, 'note() ran in an isolated worker, never the shared peer')
+  assert.ok(prepared.includes('s-retained'), 'prepareSecretEnvForSession ran for cold shared-ACP note()')
+  assert.equal(sharedEngine.retainedMcps.has('s-retained'), false, 'stale retained MCP entry was evicted')
+  assert.equal(oldRetainedMcp.closed, true, 'stale retained MCP server was closed')
+  assert.equal(adapter.live.has('s-retained'), false, 'isolated maintenance live was cleaned up after note()')
+
+  prepared.length = 0
+  const compacted = await adapter.compact('s-retained', AbortSignal.timeout(30_000))
+  assert.equal(compacted, 'done', 'cold shared-ACP compact() succeeds instead of returning unsupported')
+  assert.ok(prepared.includes('s-retained'), 'prepareSecretEnvForSession ran for cold shared-ACP compact()')
+  assert.equal(adapter.live.has('s-retained'), false, 'isolated maintenance live was cleaned up after compact()')
+
+  // Cold session with persisted cliSessionId and zero retained MCP entry on shared peer.
+  records['s-cold-only'] = {
+    route: 'local-acp-fake',
+    cliSessionId: records['s-retained'].cliSessionId,
+    cwd: records['s-retained'].cwd,
+    model: 'default',
+  }
+  const coldNote = JSON.parse(await adapter.note('s-cold-only', 'show-shell-env', AbortSignal.timeout(30_000)))
+  assert.equal(coldNote.granted, true)
+  assert.equal(coldNote.inherited, false)
+  assert.notEqual(coldNote.pid, keeper.pid)
+  assert.equal(await adapter.compact('s-cold-only', AbortSignal.timeout(30_000)), 'done')
+  assert.equal(adapter.live.has('s-cold-only'), false)
+
+  // Shared-peer sibling remained undisturbed throughout.
+  const keeperAfter = await probe('keeper', 'm2')
+  assert.equal(keeperAfter.pid, keeper.pid)
+  assert.equal(keeperAfter.granted, false)
+})
+
+test('PR4188 P1-2: reopenStaleLive() preserves all remaining queued prompts and skips duplicate context stashing on back-to-back secret changes', async (t) => {
+  for (const kind of ['claude', 'codex']) {
+    const route = kind === 'claude' ? 'local-claude-code' : 'local-codex-cli'
+    let version = 'v1'
+    let attempt = 0
+    const dispatched = []
+    let releaseFirstPrompt
+    const firstPromptPaused = Promise.withResolvers()
+    const savedRecords = {}
+    const adapter = new LocalAgentAdapter({
+      rt: { warn: () => {} },
+      customAgents: () => [],
+      findExecutable: p => p,
+      secretEnvForSession: () => ({ DSH_SECRET_ENV_PROBE: version }),
+      spawnEngine: () => ({
+        open: async (_sid, args) => {
+          const openVersion = kind === 'codex' ? version : (args.env?.DSH_SECRET_ENV_PROBE ?? 'none')
+          return {
+            cliSessionId: `cli-${kind}-${++attempt}`,
+            threadId: `cli-${kind}-${attempt}`,
+            resumed: true,
+            openVersion,
+            next: () => new Promise(() => {}),
+          }
+        },
+        prompt: async (session, blocks, opts) => {
+          const text = blocks.filter(b => b.type === 'text').map(b => b.text).join('\n')
+          if (session.openVersion === 'v2') {
+            firstPromptPaused.resolve()
+            await new Promise((resolve) => { releaseFirstPrompt = resolve })
+            opts.signal?.throwIfAborted()
+          }
+          opts.beforeDispatch?.(true)
+          opts.onDispatch?.()
+          dispatched.push({ version: session.openVersion, text })
+          queueMicrotask(() => {
+            const live = adapter.live.get('s-reopen')
+            if (live?.engineSession === session && !live.dead) {
+              live.push({ type: 'text', text: `ok:${text}` })
+              live.push({ type: 'done', reason: 'stop' })
+            }
+          })
+          return `turn-${dispatched.length}`
+        },
+        cancel: () => {},
+        closeSession: async () => {},
+        forget: () => {},
+        close: async () => {},
+      }),
+      record: sid => savedRecords[sid],
+      saveRecord: (sid, rec) => { savedRecords[sid] = rec },
+      presetFor: () => 'workspace-write',
+      reviewFor: () => false,
+      cwdFor: async () => tmpdir(),
+      probeCwd: () => tmpdir(),
+      toolsFor: () => [],
+    })
+    t.after(() => adapter.dispose())
+
+    const oldEngine = adapter.deps.spawnEngine(kind, route, ENGINES[route])
+    const staleLive = adapter.createLive({
+      sessionId: 's-reopen',
+      route,
+      spec: ENGINES[route],
+      engine: oldEngine,
+      secrets: { DSH_SECRET_ENV_PROBE: 'v1' },
+      record: { route, cliSessionId: `cli-${kind}-0` },
+      effectivePreset: 'workspace-write',
+      model: 'default',
+    })
+    staleLive._registered = true
+    staleLive.state = 'running'
+    staleLive.secretsStale = true
+    staleLive.engineSession = { cliSessionId: `cli-${kind}-0`, threadId: `cli-${kind}-0`, openVersion: 'v1', next: () => new Promise(() => {}) }
+    staleLive.queue.push(
+      { blocks: [{ type: 'text', text: 'item-1' }], flushedContext: [{ id: 'ctx-1', text: 'Context 1' }], delivery: { id: 'd1' } },
+      { blocks: [{ type: 'text', text: 'item-2' }], flushedContext: [{ id: 'ctx-2', text: 'Context 2' }], delivery: { id: 'd2' } },
+      { blocks: [{ type: 'text', text: 'item-3' }], delivery: { id: 'd3' } },
+    )
+    adapter.live.set('s-reopen', staleLive)
+    savedRecords['s-reopen'] = { route, cliSessionId: `cli-${kind}-0` }
+
+    // Rotate v1 -> v2 and end the stale running turn so drain() invokes reopenStaleLive().
+    version = 'v2'
+    staleLive.push({ type: 'done', reason: 'stop' })
+    const drainPromise = collect(adapter.drain(staleLive, options('s-reopen', [], { provider: route })))
+    await firstPromptPaused.promise
+
+    const v2Live = adapter.live.get('s-reopen')
+    assert.ok(v2Live && v2Live !== staleLive, `${kind}: fresh v2 live opened`)
+
+    // Fire a second secret change (v2 -> v3) BEFORE v2 wire dispatch completes.
+    version = 'v3'
+    const syncPromise = adapter.secretsChanged()
+    assert.equal(v2Live.staleRecovery?.queue?.length, 2, `${kind}: staleRecovery captured both remaining queued prompts`)
+    assert.equal((v2Live.pendingContext ?? []).some(e => e.id === 'ctx-1'), false, `${kind}: ctx-1 was not duplicated into pendingContext`)
+    releaseFirstPrompt()
+    await syncPromise
+    const out = await drainPromise
+    assert.equal(out.finish?.kind, 'stop', `${kind}: drain finished cleanly after back-to-back rotation`)
+    assert.deepEqual(
+      dispatched,
+      [
+        { version: 'v3', text: 'item-1' },
+        { version: 'v3', text: 'item-2' },
+        { version: 'v3', text: 'item-3' },
+      ],
+      `${kind}: all three queued prompts dispatched on v3 in exact order`,
+    )
+    assert.equal(adapter.carriedSessionState.get('s-reopen')?.pendingContext?.some(e => e.id === 'ctx-1') ?? false, false, `${kind}: ctx-1 not left duplicated in carriedSessionState`)
+  }
+})
+
+test('PR4188 P1-2b: reopenStaleLive() skips markHanded and preserves rest when revokeStaleSecretsSync() fires before closeLive()', async (t) => {
+  let version = 'v2'
+  let releasePrompt
+  const promptEntered = Promise.withResolvers()
+  const savedRecords = {}
+  const handedIds = []
+  const adapter = new LocalAgentAdapter({
+    rt: { warn: () => {} },
+    customAgents: () => [],
+    findExecutable: p => p,
+    secretEnvForSession: () => ({ DSH_SECRET_ENV_PROBE: version }),
+    spawnEngine: () => ({
+      open: async () => ({ cliSessionId: 'cli-1', resumed: true, next: () => new Promise(() => {}) }),
+      prompt: async (_session, _blocks, opts) => {
+        promptEntered.resolve()
+        await new Promise((resolve) => { releasePrompt = resolve })
+        opts.signal?.throwIfAborted()
+      },
+      cancel: () => {},
+      closeSession: async () => {},
+      forget: () => {},
+      close: async () => {},
+    }),
+    record: sid => savedRecords[sid],
+    saveRecord: (sid, rec) => {
+      savedRecords[sid] = rec
+      if (rec.handedId !== undefined) handedIds.push(rec.handedId)
+    },
+    presetFor: () => 'workspace-write',
+    reviewFor: () => false,
+    cwdFor: async () => tmpdir(),
+    probeCwd: () => tmpdir(),
+    toolsFor: () => [],
+  })
+  t.after(() => adapter.dispose())
+
+  const queuedItems = [
+    { blocks: [{ type: 'text', text: 'item-1' }], flushedContext: [{ id: 'ctx-1', text: 'C1' }], delivery: { id: 'd1' } },
+    { blocks: [{ type: 'text', text: 'item-2' }], delivery: { id: 'd2' } },
+  ]
+  const reopenPromise = adapter.reopenStaleLive('s-race', options('s-race', [], { provider: 'local-claude-code' }), queuedItems)
+  await promptEntered.promise
+  const freshLive = adapter.live.get('s-race')
+  version = 'v3'
+  // Trigger synchronous revoke WITHOUT closeLive yet (simulates re-entrant secretsChanged()).
+  adapter.revokeStaleSecretsSync()
+  releasePrompt()
+  const returned = await reopenPromise
+  assert.equal(returned, freshLive)
+  assert.deepEqual(handedIds, [], 'must not mark first.delivery handed when pendingStaleCloseError/staleRecovery is set')
+  assert.equal(freshLive.staleRecovery?.queue?.length, 1, 'rest item preserved in staleRecovery.queue')
+  assert.equal(freshLive.staleRecovery?.queue?.[0]?.blocks?.[0]?.text, 'item-2')
+  assert.equal((freshLive.pendingContext ?? []).some(e => e.id === 'ctx-1'), false, 'ctx-1 not duplicated before retry')
+})
+
+test('PR4188 P1-3: secretsChanged() during openLiveSession() and openFor() retries with fresh secrets instead of aborting', async (t) => {
+  // Sub-case A: stream() with engine.open() resolving after closeLive AND rejecting after closeLive.
+  for (const rejectOnClose of [false, true]) {
+    let version = 'v1'
+    let openCalls = 0
+    const openedVersions = []
+    let releaseFirstOpen
+    const firstOpenEntered = Promise.withResolvers()
+    const savedRecords = {}
+    const adapter = new LocalAgentAdapter({
+      rt: { warn: () => {} },
+      customAgents: () => [],
+      findExecutable: p => p,
+      secretEnvForSession: () => ({ DSH_SECRET_ENV_PROBE: version }),
+      spawnEngine: () => ({
+        open: async (_sid, args) => {
+          const callNo = ++openCalls
+          const openVersion = args.env?.DSH_SECRET_ENV_PROBE ?? 'none'
+          openedVersions.push(openVersion)
+          if (callNo === 1) {
+            firstOpenEntered.resolve()
+            await new Promise((resolve) => { releaseFirstOpen = resolve })
+            if (rejectOnClose) throw new Error('session closed while opening')
+          }
+          return { cliSessionId: `cli-${callNo}`, resumed: true, openVersion, next: () => new Promise(() => {}) }
+        },
+        prompt: async (session, _blocks, opts) => {
+          opts.beforeDispatch?.(true)
+          opts.onDispatch?.()
+          queueMicrotask(() => {
+            const live = adapter.live.get('s-open-stream')
+            if (live?.engineSession === session && !live.dead) {
+              live.push({ type: 'text', text: `version:${session.openVersion}` })
+              live.push({ type: 'done', reason: 'stop' })
+            }
+          })
+        },
+        cancel: () => {},
+        closeSession: async () => {},
+        forget: () => {},
+        close: async () => {},
+      }),
+      record: sid => savedRecords[sid],
+      saveRecord: (sid, rec) => { savedRecords[sid] = rec },
+      presetFor: () => 'workspace-write',
+      reviewFor: () => false,
+      cwdFor: async () => tmpdir(),
+      probeCwd: () => tmpdir(),
+      toolsFor: () => [],
+    })
+    t.after(() => adapter.dispose())
+
+    const streamPromise = collect(adapter.stream(options('s-open-stream', [user('m1', 'hello')], { provider: 'local-claude-code' })))
+    await firstOpenEntered.promise
+    const firstLive = adapter.live.get('s-open-stream')
+    version = 'v2'
+    const syncPromise = adapter.secretsChanged()
+    assert.equal(firstLive.closeFailure?.error?.secretsStaleRetry, true, `rejectOnClose=${rejectOnClose}: closeFailure tagged with secretsStaleRetry`)
+    releaseFirstOpen()
+    await syncPromise
+    const out = await streamPromise
+    assert.equal(out.finish?.kind, 'stop', `rejectOnClose=${rejectOnClose}: stream retried and succeeded`)
+    assert.equal(out.text, 'version:v2', `rejectOnClose=${rejectOnClose}: stream ran on v2`)
+    assert.deepEqual(openedVersions, ['v1', 'v2'])
+  }
+
+  // Sub-case B: reopenStaleLive() hits secretsChanged() during openCwdFor (before openingSession is set).
+  {
+    let version = 'v2'
+    let cwdCalls = 0
+    let releaseFirstCwd
+    const firstCwdEntered = Promise.withResolvers()
+    const dispatched = []
+    const savedRecords = { 's-open-reopen': { route: 'local-claude-code', cliSessionId: 'cli-0' } }
+    const adapter = new LocalAgentAdapter({
+      rt: { warn: () => {} },
+      customAgents: () => [],
+      findExecutable: p => p,
+      secretEnvForSession: () => ({ DSH_SECRET_ENV_PROBE: version }),
+      spawnEngine: () => ({
+        open: async (_sid, args) => ({ cliSessionId: 'cli-new', resumed: true, openVersion: args.env?.DSH_SECRET_ENV_PROBE ?? 'none', next: () => new Promise(() => {}) }),
+        prompt: async (session, blocks, opts) => {
+          opts.beforeDispatch?.(true)
+          opts.onDispatch?.()
+          dispatched.push({ version: session.openVersion, text: blocks.filter(b => b.type === 'text').map(b => b.text).join('\n') })
+          queueMicrotask(() => {
+            const live = adapter.live.get('s-open-reopen')
+            if (live?.engineSession === session && !live.dead) {
+              live.push({ type: 'text', text: 'done' })
+              live.push({ type: 'done', reason: 'stop' })
+            }
+          })
+        },
+        cancel: () => {},
+        closeSession: async () => {},
+        forget: () => {},
+        close: async () => {},
+      }),
+      record: sid => savedRecords[sid],
+      saveRecord: (sid, rec) => { savedRecords[sid] = rec },
+      presetFor: () => 'workspace-write',
+      reviewFor: () => false,
+      cwdFor: async () => {
+        if (++cwdCalls === 1) {
+          firstCwdEntered.resolve()
+          await new Promise((resolve) => { releaseFirstCwd = resolve })
+        }
+        return tmpdir()
+      },
+      probeCwd: () => tmpdir(),
+      toolsFor: () => [],
+    })
+    t.after(() => adapter.dispose())
+
+    const staleLive = adapter.createLive({
+      sessionId: 's-open-reopen',
+      route: 'local-claude-code',
+      spec: ENGINES['local-claude-code'],
+      engine: adapter.deps.spawnEngine('claude', 'local-claude-code', ENGINES['local-claude-code']),
+      secrets: { DSH_SECRET_ENV_PROBE: 'v1' },
+      record: { route: 'local-claude-code', cliSessionId: 'cli-0' },
+      effectivePreset: 'workspace-write',
+      model: 'default',
+    })
+    staleLive._registered = true
+    staleLive.state = 'running'
+    staleLive.secretsStale = true
+    staleLive.engineSession = { cliSessionId: 'cli-0', next: () => new Promise(() => {}) }
+    staleLive.queue.push(
+      { blocks: [{ type: 'text', text: 'q1' }], flushedContext: [{ id: 'c1', text: 'ctx' }] },
+      { blocks: [{ type: 'text', text: 'q2' }] },
+    )
+    adapter.live.set('s-open-reopen', staleLive)
+
+    staleLive.push({ type: 'done', reason: 'stop' })
+    const drainPromise = collect(adapter.drain(staleLive, options('s-open-reopen', [], { provider: 'local-claude-code' })))
+    await firstCwdEntered.promise
+    const openingLive = adapter.live.get('s-open-reopen')
+    assert.equal(openingLive.openingSession, undefined, 'openingSession not yet assigned during openCwdFor')
+    assert.equal(openingLive.openingCount, 1, 'openingCount tracks in-flight openCwdFor')
+    version = 'v3'
+    const syncPromise = adapter.secretsChanged()
+    assert.equal(openingLive.closeFailure?.error?.secretsStaleRetry, true)
+    releaseFirstCwd()
+    await syncPromise
+    const out = await drainPromise
+    assert.equal(out.finish?.kind, 'stop')
+    assert.deepEqual(dispatched, [
+      { version: 'v3', text: 'q1' },
+      { version: 'v3', text: 'q2' },
+    ])
+  }
+
+  // Sub-case C: maintain() note() hits secretsChanged() during openFor().
+  {
+    let version = 'v1'
+    let cwdCalls = 0
+    let releaseFirstCwd
+    const firstCwdEntered = Promise.withResolvers()
+    const savedRecords = { 's-open-maintain': { route: 'local-acp-fake', cliSessionId: 'cli-0' } }
+    const adapter = new LocalAgentAdapter({
+      rt: { warn: () => {} },
+      customAgents: () => [{ id: 'fake', name: 'Fake ACP', command: 'x', args: [], supportsSecretEnv: true }],
+      findExecutable: p => p,
+      secretEnvForSession: () => ({ DSH_SECRET_ENV_PROBE: version }),
+      spawnEngine: () => ({
+        open: async (_sid, args) => ({ acpSessionId: 'cli-0', resumed: true, openVersion: args.env?.DSH_SECRET_ENV_PROBE ?? 'none', next: () => new Promise(() => {}) }),
+        prompt: async (session, _blocks, opts) => {
+          opts.beforeDispatch?.(true)
+          opts.onDispatch?.()
+          queueMicrotask(() => {
+            const live = adapter.live.get('s-open-maintain')
+            if (live?.engineSession === session && !live.dead) {
+              live.push({ type: 'text', text: `note:${session.openVersion}` })
+              live.push({ type: 'done', reason: 'stop' })
+            }
+          })
+        },
+        cancel: () => {},
+        closeSession: async () => true,
+        forget: () => {},
+        close: async () => {},
+      }),
+      record: sid => savedRecords[sid],
+      saveRecord: (sid, rec) => { savedRecords[sid] = rec },
+      presetFor: () => 'workspace-write',
+      reviewFor: () => false,
+      cwdFor: async () => {
+        if (++cwdCalls === 1) {
+          firstCwdEntered.resolve()
+          await new Promise((resolve) => { releaseFirstCwd = resolve })
+        }
+        return tmpdir()
+      },
+      probeCwd: () => tmpdir(),
+      toolsFor: () => [],
+    })
+    t.after(() => adapter.dispose())
+
+    const notePromise = adapter.note('s-open-maintain', 'check env', AbortSignal.timeout(30_000))
+    await firstCwdEntered.promise
+    const openingLive = adapter.live.get('s-open-maintain')
+    assert.ok(openingLive, 'cold secret shared-ACP session registered via liveFor() during maintain()')
+    version = 'v2'
+    const syncPromise = adapter.secretsChanged()
+    assert.equal(openingLive.closeFailure?.error?.secretsStaleRetry, true)
+    releaseFirstCwd()
+    await syncPromise
+    assert.equal(await notePromise, 'note:v2')
+  }
+})
+
+test('PR4188 P2-1: openLiveSession() releaseFreshMcp() does not throw TypeError when ensureMcp() returns undefined', async (t) => {
+  const adapter = makeAdapter()
+  t.after(() => adapter.dispose())
+  adapter.ensureMcp = async () => undefined
+  const realError = Object.assign(new Error('engine open boom'), { code: 'LOCAL_AGENT_EXIT' })
+  const live = adapter.createLive({
+    sessionId: 's-no-mcp',
+    route: 'local-claude-code',
+    spec: ENGINES['local-claude-code'],
+    engine: {
+      open: async () => { throw realError },
+      closeSession: async () => {},
+      forget: () => {},
+      close: async () => {},
+    },
+    record: undefined,
+    effectivePreset: 'workspace-write',
+    model: 'default',
+  })
+  await assert.rejects(
+    adapter.openLiveSession(live, 's-no-mcp', { model: 'default', messages: [] }),
+    err => !(err instanceof TypeError) && err?.code === 'LOCAL_AGENT_EXIT' && /engine open boom/.test(err.message),
+    'real openEngineSession error must propagate instead of TypeError reading close of undefined',
+  )
 })
