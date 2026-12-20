@@ -2760,6 +2760,7 @@ export const FR = {
   "Server URL": "URL du serveur",
   "Tool prefixes": "Préfixes d’outils",
   "Plugin registries": "Registres d’extensions",
+  "Community plugins": "Plugins communautaires",
   "Community registries": "Registres communautaires",
   "Search plugins…": "Rechercher des extensions…",
   "All sources": "Toutes les sources",

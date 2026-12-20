@@ -2635,6 +2635,7 @@ var init_zh = __esm({
       "Server URL": "服务地址",
       "Tool prefixes": "工具前缀",
       "Plugin registries": "插件收录仓库",
+      "Community plugins": "社区插件",
       "Community registries": "社区插件源",
       "Search plugins…": "搜索插件…",
       "All sources": "全部来源",
@@ -7085,6 +7086,7 @@ var init_ja = __esm({
       "Server URL": "サーバー URL",
       "Tool prefixes": "ツール プレフィックス",
       "Plugin registries": "プラグイン レジストリ",
+      "Community plugins": "コミュニティ プラグイン",
       "Community registries": "コミュニティ レジストリ",
       "Search plugins…": "プラグインを検索…",
       "All sources": "すべてのソース",
@@ -11806,6 +11808,7 @@ var init_ko = __esm({
       "Server URL": "서버 URL",
       "Tool prefixes": "도구 접두사",
       "Plugin registries": "플러그인 레지스트리",
+      "Community plugins": "커뮤니티 플러그인",
       "Community registries": "커뮤니티 레지스트리",
       "Search plugins…": "플러그인 검색…",
       "All sources": "모든 소스",
@@ -16528,6 +16531,7 @@ var init_es = __esm({
       "Server URL": "URL del servidor",
       "Tool prefixes": "Prefijos de herramientas",
       "Plugin registries": "Registros de plugins",
+      "Community plugins": "Plugins de la comunidad",
       "Community registries": "Registros de la comunidad",
       "Search plugins…": "Buscar plugins…",
       "All sources": "Todas las fuentes",
@@ -21206,6 +21210,7 @@ var init_fr = __esm({
       "Server URL": "URL du serveur",
       "Tool prefixes": "Préfixes d’outils",
       "Plugin registries": "Registres d’extensions",
+      "Community plugins": "Plugins communautaires",
       "Community registries": "Registres communautaires",
       "Search plugins…": "Rechercher des extensions…",
       "All sources": "Toutes les sources",
@@ -25927,6 +25932,7 @@ var init_de = __esm({
       "Server URL": "Server-URL",
       "Tool prefixes": "Tool-Präfixe",
       "Plugin registries": "Plugin-Register",
+      "Community plugins": "Community-Plugins",
       "Community registries": "Community-Register",
       "Search plugins…": "Plugins suchen…",
       "All sources": "Alle Quellen",
@@ -96497,6 +96503,9 @@ function sourceKeyOf(plugin) {
   if (plugin.sourceId === "builtin" || plugin.sourceId === "installed" || plugin.sourceId === "runtime" || plugin.sourceId === "custom") return null;
   return plugin.sourceId || null;
 }
+function isRecommendedPlugin(plugin) {
+  return plugin?.featured === true && (plugin.sourceId === "official" || plugin.sourceId === "bundled");
+}
 function pluginMatchesQuery(plugin, needle) {
   if (!needle) return true;
   const hay = [
@@ -97487,6 +97496,14 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
     () => filtered.filter((p) => !p.slot && !p.installed && !p.builtin),
     [filtered]
   );
+  const recommendedDiscover = (0, import_react94.useMemo)(
+    () => generalDiscover.filter(isRecommendedPlugin),
+    [generalDiscover]
+  );
+  const communityDiscover = (0, import_react94.useMemo)(
+    () => generalDiscover.filter((p) => !isRecommendedPlugin(p)),
+    [generalDiscover]
+  );
   const detailPlugin = subview?.plugin ? plugins.find((p) => p.id === subview.plugin) : null;
   const inMainView = only === null && !detailPlugin && subview !== "add" && subview !== "installed";
   const showBrowserSection = (category === "all" || category === "browser") && browserList.length > 0;
@@ -97662,8 +97679,8 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
   const showCategories = availableCategories.length > 2 || category !== "all";
   const showSearchBar = plugins.filter((p) => p.id !== "builtin:readonly").length > 3 || normalizedQuery.length > 0 || availableSources.length > 0;
   const multiSourceActive = availableSources.length > 0;
-  const visibleDiscover = generalDiscover.slice(0, discoverLimit);
-  const remainingDiscover = Math.max(0, generalDiscover.length - visibleDiscover.length);
+  const visibleCommunity = communityDiscover.slice(0, discoverLimit);
+  const remainingCommunity = Math.max(0, communityDiscover.length - visibleCommunity.length);
   return (0, import_react94.createElement)(
     "div",
     { className: "bt-plugins-page", "aria-busy": loading || void 0 },
@@ -97822,19 +97839,46 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
           }))
         )
       ) : null,
-      visibleDiscover.length > 0 ? (0, import_react94.createElement)(
+      recommendedDiscover.length > 0 ? (0, import_react94.createElement)(
         "section",
-        { key: "discover", className: "bt-plg-section" },
+        { key: "recommended", className: "bt-plg-section", "data-section": "recommended" },
         (0, import_react94.createElement)(
           "div",
           { className: "bt-plg-sec-head" },
-          (0, import_react94.createElement)("h3", null, t("Discover")),
-          generalDiscover.length > 1 ? (0, import_react94.createElement)("span", { className: "bt-plg-sec-meta" }, String(generalDiscover.length)) : null
+          (0, import_react94.createElement)("h3", null, t("Recommended")),
+          recommendedDiscover.length > 1 ? (0, import_react94.createElement)("span", { className: "bt-plg-sec-meta" }, String(recommendedDiscover.length)) : null
         ),
         (0, import_react94.createElement)(
           "div",
-          { className: visibleDiscover.length > 1 ? "bt-plg-grid" : "bt-plg-list" },
-          visibleDiscover.map((plugin) => (0, import_react94.createElement)(PluginTile, {
+          { className: recommendedDiscover.length > 1 ? "bt-plg-grid" : "bt-plg-list" },
+          recommendedDiscover.map((plugin) => (0, import_react94.createElement)(PluginTile, {
+            key: plugin.id,
+            plugin,
+            managerAvailable: view?.managerAvailable === true,
+            busyId,
+            readOnly,
+            onOpen: (id) => setSubview({ plugin: id }),
+            onActivateSlot: handleActivateSlot,
+            onInstall: handleInstall,
+            onToggle: handleToggle,
+            onCopy: handleCopy,
+            onConsent: handleConsent
+          }))
+        )
+      ) : null,
+      visibleCommunity.length > 0 ? (0, import_react94.createElement)(
+        "section",
+        { key: "community", className: "bt-plg-section", "data-section": "community" },
+        (0, import_react94.createElement)(
+          "div",
+          { className: "bt-plg-sec-head" },
+          (0, import_react94.createElement)("h3", null, t("Community plugins")),
+          communityDiscover.length > 1 ? (0, import_react94.createElement)("span", { className: "bt-plg-sec-meta" }, String(communityDiscover.length)) : null
+        ),
+        (0, import_react94.createElement)(
+          "div",
+          { className: visibleCommunity.length > 1 ? "bt-plg-grid" : "bt-plg-list" },
+          visibleCommunity.map((plugin) => (0, import_react94.createElement)(PluginTile, {
             key: plugin.id,
             plugin,
             showSourceMeta: multiSourceActive && sourceFilter === "all",
@@ -97849,17 +97893,17 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
             onConsent: handleConsent
           }))
         ),
-        remainingDiscover > 0 ? (0, import_react94.createElement)(
+        remainingCommunity > 0 ? (0, import_react94.createElement)(
           "div",
           { className: "bt-plg-more" },
           (0, import_react94.createElement)("button", {
             type: "button",
             className: "bt-soft bt-soft-sm",
             onClick: () => setDiscoverLimit((n) => n + DISCOVER_PAGE_SIZE)
-          }, t("Show more ({count})", { count: remainingDiscover }))
+          }, t("Show more ({count})", { count: remainingCommunity }))
         ) : null
       ) : null,
-      !showBrowserSection && generalInstalled.length === 0 && visibleDiscover.length === 0 ? (0, import_react94.createElement)("p", { key: "empty", className: "bt-plg-empty" }, t("No matching plugins")) : null
+      !showBrowserSection && generalInstalled.length === 0 && recommendedDiscover.length === 0 && visibleCommunity.length === 0 ? (0, import_react94.createElement)("p", { key: "empty", className: "bt-plg-empty" }, t("No matching plugins")) : null
     ],
     engineDiagnostics
   );

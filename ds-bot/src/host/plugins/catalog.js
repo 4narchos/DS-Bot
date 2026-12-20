@@ -754,7 +754,7 @@ function parseDshFormat1Registry(doc, { sourceId = 'custom', sourceName = 'Commu
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
     const pkgName = String(raw.name ?? '').trim()
     if (!pkgName || pkgName.length > 214 || pkgName.includes('..') || !NPM_PACKAGE_NAME_RE.test(pkgName)) continue
-    if (FORMAT1_EXCLUDED_PACKAGES.has(pkgName) || isBlockedEngineBundle(pkgName, { desktop: false })) continue
+    if (FORMAT1_EXCLUDED_PACKAGES.has(pkgName.toLowerCase()) || isBlockedEngineBundle(pkgName.toLowerCase(), { desktop: false })) continue
     const id = `dsh:${pkgName}`
     if (!ENTRY_ID_RE.test(id) || seen.has(id)) continue
     const resolved = format1InstallSpec(pkgName, raw.versions)
@@ -887,8 +887,8 @@ export function parsePluginRegistry(doc, { sourceId = 'official', sourceName = '
       kind,
       execution: normalizedExecution.execution,
       capabilities: normalizedExecution.capabilities,
-      featured: raw.featured === true,
-      verified: sourceId === 'official' && raw.verified === true,
+      featured: (sourceId === 'official' || sourceId === 'bundled') && raw.featured === true,
+      verified: (sourceId === 'official' || sourceId === 'bundled') && raw.verified === true,
       tags: cleanStringList(raw.tags, 12),
       toolPrefixes: cleanStringList(raw.toolPrefixes, 24),
       install,

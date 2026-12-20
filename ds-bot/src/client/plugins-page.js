@@ -94,6 +94,10 @@ function sourceKeyOf(plugin) {
   return plugin.sourceId || null
 }
 
+function isRecommendedPlugin(plugin) {
+  return plugin?.featured === true && (plugin.sourceId === 'official' || plugin.sourceId === 'bundled')
+}
+
 function pluginMatchesQuery(plugin, needle) {
   if (!needle) return true
   const hay = [
@@ -1020,6 +1024,17 @@ export function PluginsPage({ roster, actions, Section, Row, only = null, initia
     () => filtered.filter(p => !p.slot && !p.installed && !p.builtin),
     [filtered],
   )
+  // Only entries marked `featured` by the official/bundled DS Bot registry appear in
+  // Recommended; external links cataloged in the registry and third-party community
+  // sources always render separately under Community plugins.
+  const recommendedDiscover = useMemo(
+    () => generalDiscover.filter(isRecommendedPlugin),
+    [generalDiscover],
+  )
+  const communityDiscover = useMemo(
+    () => generalDiscover.filter(p => !isRecommendedPlugin(p)),
+    [generalDiscover],
+  )
 
   const detailPlugin = subview?.plugin ? plugins.find(p => p.id === subview.plugin) : null
   const inMainView = only === null && !detailPlugin && subview !== 'add' && subview !== 'installed'
@@ -1151,8 +1166,8 @@ export function PluginsPage({ roster, actions, Section, Row, only = null, initia
   const showCategories = availableCategories.length > 2 || category !== 'all'
   const showSearchBar = plugins.filter(p => p.id !== 'builtin:readonly').length > 3 || normalizedQuery.length > 0 || availableSources.length > 0
   const multiSourceActive = availableSources.length > 0
-  const visibleDiscover = generalDiscover.slice(0, discoverLimit)
-  const remainingDiscover = Math.max(0, generalDiscover.length - visibleDiscover.length)
+  const visibleCommunity = communityDiscover.slice(0, discoverLimit)
+  const remainingCommunity = Math.max(0, communityDiscover.length - visibleCommunity.length)
 
   return h('div', { className: 'bt-plugins-page', 'aria-busy': loading || undefined },
     banners,
@@ -1264,14 +1279,34 @@ export function PluginsPage({ roster, actions, Section, Row, only = null, initia
               onCopy: handleCopy,
               onConsent: handleConsent,
             })))) : null,
-        visibleDiscover.length > 0 ? h('section', { key: 'discover', className: 'bt-plg-section' },
+        recommendedDiscover.length > 0 ? h('section', { key: 'recommended', className: 'bt-plg-section', 'data-section': 'recommended' },
           h('div', { className: 'bt-plg-sec-head' },
-            h('h3', null, t('Discover')),
-            generalDiscover.length > 1
-              ? h('span', { className: 'bt-plg-sec-meta' }, String(generalDiscover.length))
+            h('h3', null, t('Recommended')),
+            recommendedDiscover.length > 1
+              ? h('span', { className: 'bt-plg-sec-meta' }, String(recommendedDiscover.length))
               : null),
-          h('div', { className: visibleDiscover.length > 1 ? 'bt-plg-grid' : 'bt-plg-list' },
-            visibleDiscover.map(plugin => h(PluginTile, {
+          h('div', { className: recommendedDiscover.length > 1 ? 'bt-plg-grid' : 'bt-plg-list' },
+            recommendedDiscover.map(plugin => h(PluginTile, {
+              key: plugin.id,
+              plugin,
+              managerAvailable: view?.managerAvailable === true,
+              busyId,
+              readOnly,
+              onOpen: id => setSubview({ plugin: id }),
+              onActivateSlot: handleActivateSlot,
+              onInstall: handleInstall,
+              onToggle: handleToggle,
+              onCopy: handleCopy,
+              onConsent: handleConsent,
+            })))) : null,
+        visibleCommunity.length > 0 ? h('section', { key: 'community', className: 'bt-plg-section', 'data-section': 'community' },
+          h('div', { className: 'bt-plg-sec-head' },
+            h('h3', null, t('Community plugins')),
+            communityDiscover.length > 1
+              ? h('span', { className: 'bt-plg-sec-meta' }, String(communityDiscover.length))
+              : null),
+          h('div', { className: visibleCommunity.length > 1 ? 'bt-plg-grid' : 'bt-plg-list' },
+            visibleCommunity.map(plugin => h(PluginTile, {
               key: plugin.id,
               plugin,
               showSourceMeta: multiSourceActive && sourceFilter === 'all',
@@ -1285,13 +1320,13 @@ export function PluginsPage({ roster, actions, Section, Row, only = null, initia
               onCopy: handleCopy,
               onConsent: handleConsent,
             }))),
-          remainingDiscover > 0 ? h('div', { className: 'bt-plg-more' },
+          remainingCommunity > 0 ? h('div', { className: 'bt-plg-more' },
             h('button', {
               type: 'button',
               className: 'bt-soft bt-soft-sm',
               onClick: () => setDiscoverLimit(n => n + DISCOVER_PAGE_SIZE),
-            }, t('Show more ({count})', { count: remainingDiscover }))) : null) : null,
-        !showBrowserSection && generalInstalled.length === 0 && visibleDiscover.length === 0
+            }, t('Show more ({count})', { count: remainingCommunity }))) : null) : null,
+        !showBrowserSection && generalInstalled.length === 0 && recommendedDiscover.length === 0 && visibleCommunity.length === 0
           ? h('p', { key: 'empty', className: 'bt-plg-empty' }, t('No matching plugins'))
           : null,
       ],

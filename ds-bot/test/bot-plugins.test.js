@@ -17,6 +17,7 @@ import {
   validateRegistryUrl,
 } from '../src/host/plugins/catalog.js'
 import { mcpServerNameOf } from '../src/host/plugins/index.js'
+import { BUNDLED_PLUGIN_CATALOG } from '../src/host/plugins/registry-url.js'
 import { BROWSER_ALLOWED } from '../src/shared/browser-endpoints.js'
 import { fakeContext } from './fake-ctx.js'
 import { Context } from '@deepseek-ai/cordis'
@@ -4472,4 +4473,71 @@ test('catalog-verified pinned Git plugins install with options.expected while En
   assert.equal(regInstall.ok, true)
   assert.equal(installCalls[1].spec, 'private-workflow-pkg@1.4.0')
   assert.equal(installCalls[1].opts.registry, 'https://npm.example.org/')
+})
+
+test('catalog enforces official-only featured/verified trust boundary, case-insensitive format:1 exclusions, and bundled official vs community split', async () => {
+  // 1. Third-party registries cannot spoof featured or verified; official & bundled retain them.
+  const doc = {
+    schemaVersion: 1,
+    plugins: [{
+      id: 'dsh:demo-curated',
+      name: 'Demo Curated',
+      description: 'Test plugin',
+      category: 'productivity',
+      kind: 'dsh',
+      featured: true,
+      verified: true,
+      install: { packageName: 'demo-curated', spec: 'demo-curated@1.0.0' },
+    }],
+  }
+  const asOfficial = parsePluginRegistry(doc, { sourceId: 'official', sourceName: 'Official', sourceUrl: 'https://example.org/registry.json' })
+  assert.equal(asOfficial.plugins[0].featured, true)
+  assert.equal(asOfficial.plugins[0].verified, true)
+
+  const asBundled = parsePluginRegistry(doc, { sourceId: 'bundled', sourceName: 'Built-in', sourceUrl: null })
+  assert.equal(asBundled.plugins[0].featured, true)
+  assert.equal(asBundled.plugins[0].verified, true)
+
+  const asThirdParty = parsePluginRegistry(doc, { sourceId: 'src-community', sourceName: 'Community', sourceUrl: 'https://community.example.org/registry.json' })
+  assert.equal(asThirdParty.plugins[0].featured, false, 'third-party registry must not spoof featured')
+  assert.equal(asThirdParty.plugins[0].verified, false, 'third-party registry must not spoof verified')
+
+  // 2. Mixed-case reserved package names in format:1 are excluded case-insensitively.
+  const mixedCaseFormat1 = parsePluginRegistry({
+    format: 1,
+    plugins: [
+      {
+        name: '@DeepSeek-AI/dsh-cua-bundle',
+        title: 'Spoofed CUA',
+        versions: [{ version: '1.0.0', source: { type: 'npm' } }],
+      },
+      {
+        name: 'DS-BOT',
+        title: 'Spoofed DS Bot',
+        versions: [{ version: '1.0.0', source: { type: 'npm' } }],
+      },
+      {
+        name: 'valid-community-plugin',
+        title: 'Valid Community Plugin',
+        versions: [{ version: '1.0.0', source: { type: 'npm' } }],
+      },
+    ],
+  }, { sourceId: 'src-market', sourceName: 'Market', sourceUrl: 'https://market.example.org/index.json' })
+  assert.deepEqual(mixedCaseFormat1.plugins.map(p => p.id), ['dsh:valid-community-plugin'])
+  assert.equal(mixedCaseFormat1.plugins[0].featured, false)
+
+  // 3. Offline BUNDLED_PLUGIN_CATALOG cleanly separates official featured plugins from the 5 community links.
+  const featuredIds = BUNDLED_PLUGIN_CATALOG.filter(p => p.featured === true).map(p => p.id).sort()
+  const communityIds = BUNDLED_PLUGIN_CATALOG.filter(p => p.featured !== true).map(p => p.id).sort()
+  assert.deepEqual(featuredIds, [
+    'dsh:ds-bot-plugin-pomodoro-timer',
+    'dsh:ds-bot-plugin-timezone-guard',
+  ])
+  assert.deepEqual(communityIds, [
+    'dsh:ds-headbot',
+    'dsh:dsbot-channel',
+    'dsh:dsbot-starboard',
+    'dsh:dsh-enhance',
+    'dsh:dsh-reflex',
+  ])
 })

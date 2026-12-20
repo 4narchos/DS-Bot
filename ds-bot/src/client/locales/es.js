@@ -2794,6 +2794,7 @@ export const ES = {
   "Server URL": "URL del servidor",
   "Tool prefixes": "Prefijos de herramientas",
   "Plugin registries": "Registros de plugins",
+  "Community plugins": "Plugins de la comunidad",
   "Community registries": "Registros de la comunidad",
   "Search plugins…": "Buscar plugins…",
   "All sources": "Todas las fuentes",

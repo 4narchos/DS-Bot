@@ -662,7 +662,7 @@ test('PluginsPage hides uninstalled engine bundles and internal DSH profile/suba
   await flush()
   const catalogTree = catalogMount.draw()
   const catalogText = textOf(catalogTree)
-  assert.match(catalogText, /Discover/)
+  assert.match(catalogText, /Community plugins/)
   assert.match(catalogText, /DS Bot Notes/)
   const notesDiscoverTile = findAll(catalogTree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('DS Bot Notes'))[0]
   assert.ok(notesDiscoverTile)
@@ -1319,4 +1319,84 @@ test('PluginsPage supports search, multi-source filtering, >6 direct display wit
     name: 'klarkxy DSH Plugins',
     url: 'https://raw.githubusercontent.com/klarkxy/dsh-plugins/main/index.json',
   }])
+})
+
+test('PluginsPage splits official Recommended plugins from Community plugins and blocks third-party featured spoofing', async () => {
+  const splitView = {
+    ...SAMPLE_VIEW,
+    plugins: [
+      SAMPLE_VIEW.plugins[0], // builtin:bot-browser
+      {
+        id: 'dsh:ds-bot-plugin-pomodoro-timer', name: 'Pomodoro Sit Timer', description: 'Official sidebar timer',
+        category: 'productivity', slot: null, kind: 'dsh', installed: false, enabled: false, active: false,
+        status: 'unavailable', builtin: false, featured: true, sourceId: 'official', sourceName: 'DS Bot Official Registry',
+        packageName: 'ds-bot-plugin-pomodoro-timer',
+      },
+      {
+        id: 'dsh:ds-bot-plugin-timezone-guard', name: 'Timezone Guard', description: 'Official timezone helper',
+        category: 'productivity', slot: null, kind: 'dsh', installed: false, enabled: false, active: false,
+        status: 'unavailable', builtin: false, featured: true, sourceId: 'bundled', sourceName: 'Built-in catalog',
+        packageName: 'ds-bot-plugin-timezone-guard',
+      },
+      {
+        id: 'dsh:dsbot-starboard', name: 'Starboard', description: 'Community collaboration board',
+        category: 'productivity', slot: null, kind: 'dsh', installed: false, enabled: false, active: false,
+        status: 'unavailable', builtin: false, featured: false, sourceId: 'official', sourceName: 'DS Bot Official Registry',
+        packageName: 'dsbot-starboard',
+      },
+      {
+        id: 'dsh:ds-headbot', name: 'DS Headbot', description: 'Community multi-team manager',
+        category: 'productivity', slot: null, kind: 'dsh', installed: false, enabled: false, active: false,
+        status: 'unavailable', builtin: false, featured: false, sourceId: 'official', sourceName: 'DS Bot Official Registry',
+        packageName: 'ds-headbot',
+      },
+      {
+        id: 'dsh:spoofed-third-party', name: 'Spoofed Market Plugin', description: 'Third-party trying to look featured',
+        category: 'tools', slot: null, kind: 'dsh', installed: false, enabled: false, active: false,
+        status: 'unavailable', builtin: false, featured: true, sourceId: 'src-community', sourceName: 'Third Party Market',
+        packageName: 'spoofed-third-party',
+      },
+    ],
+  }
+  const { draw } = mountPluginsPage({ view: splitView })
+  draw()
+  await flush()
+  let tree = draw()
+
+  const recSection = findAll(tree, n => n.type === 'section' && n.props?.['data-section'] === 'recommended')[0]
+  const comSection = findAll(tree, n => n.type === 'section' && n.props?.['data-section'] === 'community')[0]
+  assert.ok(recSection, 'Recommended section renders for official featured plugins')
+  assert.ok(comSection, 'Community plugins section renders for non-featured and third-party plugins')
+
+  const recText = textOf(recSection)
+  const comText = textOf(comSection)
+  assert.match(recText, /Recommended/)
+  assert.match(recText, /Pomodoro Sit Timer/)
+  assert.match(recText, /Timezone Guard/)
+  assert.doesNotMatch(recText, /Starboard|DS Headbot|Spoofed Market Plugin/)
+
+  assert.match(comText, /Community plugins/)
+  assert.match(comText, /Starboard/)
+  assert.match(comText, /DS Headbot/)
+  assert.match(comText, /Spoofed Market Plugin/, 'third-party featured:true must be demoted into Community plugins')
+  assert.doesNotMatch(comText, /Pomodoro Sit Timer|Timezone Guard/)
+
+  // Filtering to the third-party source hides the empty Recommended section cleanly.
+  const sourceGroup = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-sources')[0]
+  const thirdPartyBtn = findAll(sourceGroup, n => n.type === 'button' && textOf(n) === 'Third Party Market')[0]
+  assert.ok(thirdPartyBtn)
+  thirdPartyBtn.props.onClick()
+  tree = draw()
+  assert.equal(findAll(tree, n => n.type === 'section' && n.props?.['data-section'] === 'recommended').length, 0)
+  assert.equal(findAll(tree, n => n.type === 'section' && n.props?.['data-section'] === 'community').length, 1)
+
+  // Resetting source and searching for an official recommended plugin hides empty Community section.
+  const allSrcBtn = findAll(findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-sources')[0], n => n.type === 'button' && textOf(n) === 'All sources')[0]
+  allSrcBtn.props.onClick()
+  tree = draw()
+  const searchInput = findAll(tree, n => n.type === 'input' && n.props?.className?.includes('bt-plg-search-input'))[0]
+  searchInput.props.onChange({ target: { value: 'pomodoro' } })
+  tree = draw()
+  assert.equal(findAll(tree, n => n.type === 'section' && n.props?.['data-section'] === 'recommended').length, 1)
+  assert.equal(findAll(tree, n => n.type === 'section' && n.props?.['data-section'] === 'community').length, 0)
 })

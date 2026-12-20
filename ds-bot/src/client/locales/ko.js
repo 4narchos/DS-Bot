@@ -2794,6 +2794,7 @@ export const KO = {
   "Server URL": "서버 URL",
   "Tool prefixes": "도구 접두사",
   "Plugin registries": "플러그인 레지스트리",
+  "Community plugins": "커뮤니티 플러그인",
   "Community registries": "커뮤니티 레지스트리",
   "Search plugins…": "플러그인 검색…",
   "All sources": "모든 소스",
