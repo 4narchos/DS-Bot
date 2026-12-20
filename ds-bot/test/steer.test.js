@@ -2019,3 +2019,81 @@ test('shell shadow: owned Classic session detaches foreground shell on user stee
   assert.ok(detachMs < 150, `expected immediate detach past grace for Classic session, waited ${detachMs}ms`)
   await stop()
 })
+
+test('shell shadow: tools/change, hideBotUnusedTools, and syncScopedTools keep live Classic session shadow and steer state intact', async () => {
+  const classicId = 'classic-sync-1'
+  const { emit, stop, rt, ctx, agentMap } = await start({ services: { jobs: jobsService(jobId => ({
+    job: { id: jobId, status: 'running', output: {} },
+    chunks: [{ text: 'still running' }],
+  })) } })
+  const nextStep = []
+  const nextTurn = []
+  const listeners = new Map()
+  const effectCleanups = []
+  const classicAgent = {
+    id: classicId,
+    session: { id: classicId, header: { cwd: '/team' } },
+    status: 'running',
+    agentListeners: listeners,
+    ctx: {
+      tools: { register: () => () => {}, restrict: () => () => {} },
+      on: (event, fn) => {
+        const list = listeners.get(event) ?? []
+        list.push(fn)
+        listeners.set(event, list)
+        return () => {
+          const at = list.indexOf(fn)
+          if (at !== -1) list.splice(at, 1)
+        }
+      },
+      effect: (execute) => {
+        const cleanup = execute?.()
+        if (typeof cleanup === 'function') effectCleanups.push(cleanup)
+      },
+    },
+    followup: () => {},
+    inject: () => {},
+    send: (msg, target) => (target === 'next-turn' ? nextTurn : nextStep).push(msg),
+    cancel: () => {},
+    inbox: { nextStep, nextTurn, prepend: (t, m) => (t === 'next-turn' ? nextTurn : nextStep).unshift(m), append: (t, m) => (t === 'next-turn' ? nextTurn : nextStep).push(m), remove: () => false },
+  }
+  agentMap.set(classicId, classicAgent)
+  rt.agentOf = id => (id === classicId ? 'agent-classic-sync' : undefined)
+
+  // Attach through the real tools.js path.
+  rt.hideBotUnusedTools(classicAgent)
+  const [wrapper] = listeners.get('tools/execute') ?? []
+  assert.equal(typeof wrapper, 'function')
+
+  await emit(classicId, 'turn/start', { turn: 1 })
+  let fellThrough = false
+  const pending = wrapper(
+    { ...execOf(classicAgent, 'c-classic-sync'), arguments: { command: 'sleep 30' } },
+    async () => { fellThrough = true; return { isError: false, value: { kind: 'foreground', output: 'native' } } },
+  )
+  await emit(classicId, 'job/registered', { jobId: 'j-classic-survived', toolCall: { callId: 'c-classic-sync' } })
+
+  // Trigger unrelated tools/change, shareBotTools (via hideBotUnusedTools), and syncScopedTools mid-turn.
+  for (const fn of ctx.listeners.get('tools/change') ?? []) await fn()
+  rt.hideBotUnusedTools(classicAgent)
+  rt.syncScopedTools()
+  await new Promise(r => setTimeout(r, 180))
+
+  // Shadow wrapper must still be installed and job tracking state must survive intact.
+  assert.equal((listeners.get('tools/execute') ?? []).includes(wrapper), true, 'Classic shell shadow must stay installed across syncScopedTools / tools/change')
+  const steer = userMessage('还在吗')
+  classicAgent.inbox.nextStep.push(steer)
+  await emit(classicId, 'agent/inbox/spliced', { target: 'next-step', inserted: [steer] })
+
+  const result = await pending
+  assert.equal(fellThrough, false)
+  assert.equal(result.isError, false)
+  assert.equal(result.value.kind, 'promoted')
+  assert.equal(result.value.jobId, 'j-classic-survived')
+
+  // Disposing the Classic agent effect must clean up the shadow cleanly.
+  assert.ok(effectCleanups.length > 0, 'shadow-only Classic holder must bind agent.ctx.effect cleanup')
+  for (const cleanup of effectCleanups) cleanup()
+  assert.equal((listeners.get('tools/execute') ?? []).length, 0, 'agent disposal must remove Classic shell shadow')
+  await stop()
+})

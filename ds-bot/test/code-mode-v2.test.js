@@ -869,3 +869,58 @@ test('installBotCodeMode yields on steer arriving during approval pause even whe
   releaseTool()
   await new Promise(r => setTimeout(r, 50))
 })
+
+test('installBotCodeMode canYieldOnSteer returns false while rt.live.pending holds a hidden peer turn', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-cm-pending-hidden-'))
+  const ctx = new Context()
+  t.after(async () => {
+    await ctx.fiber.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  await mountAgentLoopTestDependencies(ctx)
+  await provideWorkingDirectoryFixture(ctx, { cwd: dir })
+
+  const bot = { id: 'bot-h', name: 'Hidden', codeMode: 'hybrid', capabilities: [], packs: [] }
+  const agent = {
+    id: 'sess-h',
+    inbox: { nextStep: [], nextTurn: [] },
+    session: { id: 'sess-h', header: { cwd: dir }, append: () => ({ seq: 0 }) },
+  }
+  const agentScope = createScope(ctx, agent)
+  agent.ctx = agentScope.ctx
+  t.after(() => agentScope.dispose())
+
+  let rt
+  const fiber = ctx.plugin({
+    name: 'test-cm-pending-hidden',
+    inject: codeMode.inject,
+    apply(child) {
+      rt = {
+        ctx: child,
+        home: dir,
+        state: { bots: { 'bot-h': bot }, capabilities: { items: {} } },
+        chatOwners: new Map([['sess-h', 'bot-h']]),
+        groupOwners: new Set(),
+        taskOwners: new Set(),
+        live: new Map([['sess-h', { turn: 1, info: undefined, claimed: [], pending: { hiddenPeer: true } }]]),
+        chatOf: id => (id === 'bot-h' ? 'sess-h' : undefined),
+        isBotSession: id => id === 'sess-h',
+        selfOf: id => (id === 'sess-h' ? 'bot-h' : id),
+        botOf: id => (id === 'bot-h' ? bot : undefined),
+        isHiddenBotWorkTurn: (_botId, info) => info?.hiddenPeer === true,
+        onSaved: () => () => {},
+        warn: () => {},
+      }
+      installBotCodeMode(rt, { ctx: child, plugin: codeMode, config: codeMode.Config({ foregroundWaitMs: 60_000 }), defaultEnabled: false })
+    },
+  })
+  await fiber
+  t.after(() => fiber.dispose())
+
+  rt.scopeCodeMode(agent)
+  const executor = ctx.tools.selectExecutor(agent)
+  assert.ok(executor instanceof CodeModeExecutor)
+  assert.equal(executor.canYieldOnSteer('sess-h', agent), false, 'pending hidden peer turn must block steer yield')
+  rt.live.get('sess-h').pending = undefined
+  assert.equal(executor.canYieldOnSteer('sess-h', agent), true, 'clearing pending hidden peer turn re-enables steer yield')
+})

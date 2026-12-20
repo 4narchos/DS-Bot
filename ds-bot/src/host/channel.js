@@ -23,6 +23,7 @@ import { phoneRoutes } from './phone.js'
 import { providerRoutes } from './providers.js'
 import { telemetryRoutes } from './telemetry.js'
 import { mcpCallsRoutes } from './mcp-calls.js'
+import { isHiddenPeerTurnFor } from './steer.js'
 import { sideAppRoutes } from './side-app.js'
 import { localAgentAccountRoutes } from './local-agents/index.js'
 import { xaiPlanRoutes } from './xai-plan.js'
@@ -3121,12 +3122,7 @@ export function install(rt) {
         blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: receipt.receiptId })
       }
     }
-    const isHiddenPeerTurnNow = () => {
-      const ownerBotId = rt.chatOwners.get(sessionId)
-      const liveEntry = ownerBotId !== undefined ? rt.live?.get(sessionId) : undefined
-      const activeInfo = liveEntry?.info ?? liveEntry?.pending ?? liveEntry?.claimed?.find(item => item?.silent !== true)
-      return ownerBotId !== undefined && rt.isHiddenBotWorkTurn?.(ownerBotId, activeInfo) === true
-    }
+    const isHiddenPeerTurnNow = () => isHiddenPeerTurnFor(rt, sessionId)
     // When steering an already-running session (and not downgraded to 'queue' by a
     // hidden peer turn), capabilities were prepared before the active turn began;
     // do not stall mid-turn user input behind a slow MCP refresh/reconnect.

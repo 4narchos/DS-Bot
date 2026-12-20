@@ -22,6 +22,14 @@ const DEFAULT_MAX_CONCURRENT_JOBS = 10
 const INLINE_OUTPUT_LIMIT = 2048
 const TERMINAL_JOB_STATUS = /\[status:\s*(?:completed|killed|failed)(?:,|\])/
 
+export function isHiddenPeerTurnFor(rt, sessionId) {
+  const botId = rt.chatOwners?.get?.(sessionId)
+  if (botId === undefined) return false
+  const entry = rt.live?.get?.(sessionId)
+  const activeInfo = entry?.info ?? entry?.pending ?? entry?.claimed?.find(item => item?.silent !== true)
+  return rt.isHiddenBotWorkTurn?.(botId, activeInfo) === true
+}
+
 const addToSetMap = (map, key, value) => {
   let set = map.get(key)
   if (set === undefined) { set = new Set(); map.set(key, set) }
@@ -143,8 +151,7 @@ export function install(rt) {
     if (entry === undefined || agent === undefined || !isActiveForeground(id, agent)) return
     const botId = rt.chatOwners.get(id)
     if (botId !== undefined) {
-      const activeInfo = entry.info ?? entry.claimed?.find(item => item?.silent !== true)
-      if (rt.isHiddenBotWorkTurn?.(botId, activeInfo)) return
+      if (isHiddenPeerTurnFor(rt, id)) return
       if (rt.isHandingOff?.(id) || rt.mustIsolateHiddenWork?.(rt.botOf(botId), id)) return
       if ([...(rt.switchJobs?.() ?? [])].some(job => job?.botId === botId && job.roomId === undefined)) return
     }
@@ -183,9 +190,7 @@ export function install(rt) {
     if (!isActiveForeground(id, agent)) return
     const botId = rt.chatOwners.get(id)
     if (botId !== undefined) {
-      const entry = rt.live.get(id)
-      const activeInfo = entry?.info ?? entry?.claimed?.find(item => item?.silent !== true)
-      if (rt.isHiddenBotWorkTurn?.(botId, activeInfo)) return
+      if (isHiddenPeerTurnFor(rt, id)) return
       if (rt.isHandingOff?.(id) || rt.mustIsolateHiddenWork?.(rt.botOf(botId), id)) return
     }
     const nextTurn = agent.inbox?.nextTurn ?? []
@@ -245,9 +250,7 @@ export function install(rt) {
         // foreground handoff isolates user input from hidden peer-Bot work.
         return { steered: 0, fallback: true }
       }
-      const entry = rt.live.get(id)
-      const activeInfo = entry?.info ?? entry?.claimed?.find(item => item?.silent !== true)
-      if (rt.isHiddenBotWorkTurn?.(botId, activeInfo)) return { steered: 0 }
+      if (isHiddenPeerTurnFor(rt, id)) return { steered: 0 }
     }
     const track = stateOf(id)
     if (track.folding) return { steered: 0 }
@@ -689,7 +692,10 @@ export function install(rt) {
     return [() => {
       ownedDisposers.delete(agent)
       if (typeof offExecute === 'function') offExecute()
-      if (id !== undefined && (liveAgent(id) === undefined || liveAgent(id) === agent)) {
+      const agentDisposed = agent.ctx?.fiber?.uid === null
+        || agent.ctx?.fiber?.disposed === true
+        || (id !== undefined && rt.isSessionDisposing?.(id) === true)
+      if (id !== undefined && (liveAgent(id) === undefined || (liveAgent(id) === agent && agentDisposed))) {
         state.delete(id)
       }
     }]
@@ -722,13 +728,7 @@ export function install(rt) {
       const botId = rt.chatOwners.get(id)
       return botId !== undefined && (typeof rt.chatOf !== 'function' || rt.chatOf(botId) === id)
     }
-    const isHiddenPeerTurn = (id) => {
-      const botId = rt.chatOwners.get(id)
-      if (botId === undefined) return false
-      const entry = rt.live.get(id)
-      const activeInfo = entry?.info ?? entry?.claimed?.find(item => item?.silent !== true)
-      return rt.isHiddenBotWorkTurn?.(botId, activeInfo) === true
-    }
+    const isHiddenPeerTurn = (id) => isHiddenPeerTurnFor(rt, id)
     const wrappedPrompt = origPrompt === undefined ? undefined : async function (request, ...rest) {
       const id = request?.sessionId
       const isTrackableSteer = request?.mode === 'steer' && trackable(id)
@@ -782,9 +782,7 @@ export function install(rt) {
     if (id === undefined || !isActiveForeground(id, agent) || message?.source?.kind !== 'user') return
     const botId = rt.chatOwners.get(id)
     if (botId !== undefined) {
-      const entry = rt.live.get(id)
-      const activeInfo = entry?.info ?? entry?.claimed?.find(item => item?.silent !== true)
-      if (rt.isHiddenBotWorkTurn?.(botId, activeInfo)) return
+      if (isHiddenPeerTurnFor(rt, id)) return
       if (rt.isHandingOff?.(id) || rt.mustIsolateHiddenWork?.(rt.botOf(botId), id)) return
     }
     const track = state.get(id)
@@ -906,10 +904,8 @@ export function install(rt) {
         if (isUserSteer(event)) {
           const ownerBotId = rt.chatOwners.get(id)
           if (ownerBotId !== undefined) {
-            const liveEntry = rt.live.get(id)
-            const activeInfo = liveEntry?.info ?? liveEntry?.claimed?.find(item => item?.silent !== true)
             if (rt.taskOwners?.has(id) || rt.isHandingOff?.(id)
-              || rt.isHiddenBotWorkTurn?.(ownerBotId, activeInfo)
+              || isHiddenPeerTurnFor(rt, id)
               || rt.mustIsolateHiddenWork?.(rt.botOf(ownerBotId), id)) break
           }
           wake(track.steerWaiters, true)

@@ -808,3 +808,47 @@ test('real DSH ReactLoopAgent: background run_code tool/ptc-dispatch-start after
   assert.equal(rig.rt.live.get('dm-a')?.calls?.size ?? 0, 0)
   assert.deepEqual(committedUserTexts(rig.agent), ['STEP_ONE', 'STEER_TWO_AFTER_BG_PTC'])
 })
+
+test('real DSH ReactLoopAgent: hidden peer turn in rt.live.pending downgrades controller steers and blocks STEER_CUT', async (t) => {
+  const rig = await createSteerLoopRig(t, { holdCallNumbers: new Set([1]) })
+  const origHidden = rig.rt.isHiddenBotWorkTurn
+  rig.rt.isHiddenBotWorkTurn = (_botId, info) => info?.hiddenPeer === true
+  t.after(() => { rig.rt.isHiddenBotWorkTurn = origHidden })
+
+  rig.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'DELEGATED_PENDING' }], source: { kind: 'user' } }))
+  await rig.callStarted.get(1).promise
+
+  // Populate ONLY `entry.pending` (with `info` and `claimed` unset/empty) to match the pre-commit window.
+  const entry = rig.rt.live.get('dm-a')
+  assert.ok(entry !== undefined)
+  entry.info = undefined
+  entry.claimed = []
+  entry.pending = { hiddenPeer: true }
+
+  // Native controller prompt(mode='steer') must downgrade to 'queue'.
+  await rig.sessionController.prompt({
+    sessionId: 'dm-a',
+    requestId: 'steer-while-pending-hidden',
+    mode: 'steer',
+    content: [{ type: 'text', text: 'USER_WAIT' }],
+  })
+  assert.equal(rig.agent.inbox.nextStep.length, 0, 'steer during hidden entry.pending must not enter nextStep')
+  assert.equal(rig.agent.inbox.nextTurn.length, 1, 'steer during hidden entry.pending must queue in nextTurn')
+
+  // Native updateQueue steer must reject with session/steer-unavailable.
+  const queuedId = rig.agent.inbox.nextTurn[0].id
+  await assert.rejects(
+    () => rig.sessionController.updateQueue({ sessionId: 'dm-a', itemId: queuedId, action: { kind: 'steer' } }),
+    err => err?.code === 'session/steer-unavailable',
+  )
+
+  // Direct inbox steer must NOT trigger STEER_CUT while `entry.pending` is hidden.
+  rig.agent.steer(createUserMessage({ content: [{ type: 'text', text: 'DIRECT_WAIT' }], source: { kind: 'user' } }))
+  await new Promise(r => setTimeout(r, 40))
+  assert.equal(rig.seenPrompts.length, 1, 'STEER_CUT must not fire while entry.pending holds a hidden peer turn')
+
+  entry.pending = undefined
+  rig.callGates.get(1).resolve()
+  await rig.agent.whenIdle()
+  assert.deepEqual(rig.seenPrompts[0].users, ['DELEGATED_PENDING'])
+})
