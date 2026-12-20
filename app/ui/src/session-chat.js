@@ -2317,10 +2317,17 @@ export function SessionTranscript({
     && globalThis.IS_REACT_ACT_ENVIRONMENT !== true
   const prevTopRef = useRef({ sessionId: null, start: 0, topPx: 0 })
   const measureMountedSlice = useCallback(() => {
-    if (!virtualActive) return
+    if (!virtualActive) {
+      pendingShrinkKeysRef.current.clear()
+      return
+    }
     const flow = scrollerRef?.current?.querySelector?.('[data-bt-flow]')
-    if (!flow) return
+    if (!flow) {
+      pendingShrinkKeysRef.current.clear()
+      return
+    }
     const map = measuredHeightsRef.current.map
+    const nextPending = new Set()
     let changed = false
     for (let el = flow.firstElementChild; el; el = el.nextElementSibling) {
       const key = el.getAttribute('data-bt-vrow')
@@ -2329,18 +2336,18 @@ export function SessionTranscript({
       const nextH = hPx > 0 ? hPx + VIRTUAL_ROW_GAP_PX : 0
       const prevH = map.get(key)
       // Do not overwrite a previously measured full height with a smaller loading-placeholder
-      // height while async images inside this remounted row are still loading; track the skipped
-      // key so image settlement or row updates re-measure it once pending clears.
+      // height while async images inside this remounted row are still loading; retain only
+      // currently mounted deferred keys so unmounted rows never leak into `sync()`.
       if (prevH !== undefined && nextH < prevH && el.querySelector?.('[data-bt-img-pending]') !== null) {
-        pendingShrinkKeysRef.current.add(key)
+        nextPending.add(key)
         continue
       }
-      pendingShrinkKeysRef.current.delete(key)
       if (prevH === undefined || Math.abs(prevH - nextH) > 2) {
         map.set(key, nextH)
         changed = true
       }
     }
+    pendingShrinkKeysRef.current = nextPending
     if (changed) {
       heightsDirtyRef.current = true
       scheduleSyncRef.current?.()

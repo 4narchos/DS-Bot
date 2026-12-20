@@ -1086,9 +1086,13 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
       type: 'assistant-stream',
       frame: { type: 'start', revision: 1, attemptId: 'att-live-1', turn: 999, step: 1 },
     }).log
-    const liveLogWithWriting = applyFrame(liveLogStarted, {
+    const liveLogBlock = applyFrame(liveLogStarted, {
       type: 'assistant-stream',
       frame: { type: 'chunk', revision: 2, attemptId: 'att-live-1', index: 0, chunk: { type: 'block-start', index: 0, blockType: 'text' } },
+    }).log
+    const liveLogWithWriting = applyFrame(liveLogBlock, {
+      type: 'assistant-stream',
+      frame: { type: 'chunk', revision: 3, attemptId: 'att-live-1', index: 1, chunk: { type: 'text-delta', index: 0, delta: 'Streaming...' } },
     }).log
     renderTranscript({ log: liveLogWithWriting, following: true })
     runRafs()
@@ -1116,16 +1120,16 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
     // live-following once `[data-bt-img-pending]` is removed without firing an IMG load event.
     const pendMarker = document.createElement('span')
     pendMarker.setAttribute('data-bt-img-pending', '')
+    const imgShrink = document.createElement('img')
     rowHeights.set(lastCommittedKey, 520)
-    lastCommitted.appendChild(pendMarker)
-    for (const cb of roCallbacks) cb()
+    lastCommitted.appendChild(imgShrink)
+    imgShrink.dispatchEvent({ type: 'load', bubbles: false })
     runRafs()
     await flushPassive()
     const tallBeforeShrink = scroller.scrollHeight
     rowHeights.set(lastCommittedKey, 120)
     // Defer shrink while marker is present (simulate live-follow image settle before React removes marker).
-    const imgShrink = document.createElement('img')
-    lastCommitted.appendChild(imgShrink)
+    lastCommitted.appendChild(pendMarker)
     imgShrink.dispatchEvent({ type: 'load', bubbles: false })
     // Now simulate React removing `[data-bt-img-pending]` before the queued rAF `sync()` runs.
     pendMarker.remove()
@@ -1137,6 +1141,56 @@ test('SessionTranscript runtime virtualization reconciles drift on topChanged=fa
     )
     imgShrink.remove()
     rowHeights.delete(lastCommittedKey)
+
+    // Verify unmounting a deferred pending-shrink row prunes it from `pendingShrinkKeysRef`
+    // so subsequent live-follow `sync()` frames keep skipping full `getBoundingClientRect()` scans.
+    const leakMarker = document.createElement('span')
+    leakMarker.setAttribute('data-bt-img-pending', '')
+    const leakImg = document.createElement('img')
+    rowHeights.set(lastCommittedKey, 520)
+    lastCommitted.appendChild(leakImg)
+    leakImg.dispatchEvent({ type: 'load', bubbles: false })
+    runRafs()
+    await flushPassive()
+    rowHeights.set(lastCommittedKey, 120)
+    lastCommitted.appendChild(leakMarker)
+    leakImg.dispatchEvent({ type: 'load', bubbles: false })
+    // Scroll to top (breaking tail-follow) to unmount `lastCommitted` and re-run measureMountedSlice on the top slice.
+    scrollTop = 0
+    renderTranscript({ log: liveLogWithWriting, following: false })
+    scroller.dispatchEvent({ type: 'scroll', bubbles: false })
+    runRafs()
+    await flushPassive()
+    assert.equal(
+      Boolean(flow.querySelector(`[data-bt-vrow="${lastCommittedKey}"]`)),
+      false,
+      'deferred row unmounts after scrolling to top',
+    )
+    leakMarker.remove()
+    leakImg.remove()
+    rowHeights.delete(lastCommittedKey)
+    // Return to live-following tail and confirm `onFlowResize` -> `sync()` skips row BCR scans.
+    scrollTop = Math.max(0, scroller.scrollHeight - 600)
+    renderTranscript({ log: liveLogWithWriting, following: true })
+    runRafs()
+    await flushPassive()
+    let vrowBcrCalls = 0
+    const prevBcr = elProto.getBoundingClientRect
+    elProto.getBoundingClientRect = function () {
+      if (this?.getAttribute?.('data-bt-vrow')) vrowBcrCalls += 1
+      return prevBcr.call(this)
+    }
+    try {
+      for (const cb of roCallbacks) cb()
+      runRafs()
+      assert.equal(
+        vrowBcrCalls,
+        0,
+        `unmounted deferred key must not trigger row getBoundingClientRect() scans on live-follow sync() (saw ${vrowBcrCalls})`,
+      )
+    } finally {
+      elProto.getBoundingClientRect = prevBcr
+    }
 
     const appCss = readFileSync(join(appDir, 'ui', 'src', 'app.css'), 'utf8')
     assert.match(appCss, /\.md_markdown img\{max-width:100%;height:auto;border-radius:6px\}/)
