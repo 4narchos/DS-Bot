@@ -3796,8 +3796,9 @@ function oversizedConsentMessage(hashError) {
       throw Object.assign(new Error('Invalid plugin slot.'), { code: 'bot/invalid' })
     }
     if (!pm || typeof pm.installBundle !== 'function') {
+      const displaySpec = installSpec.includes('&') ? `"${installSpec}"` : installSpec
       throw Object.assign(
-        new Error(`Plugin installation is unavailable in this environment. Install manually via: dsh plugin add ${installSpec}`),
+        new Error(`Plugin installation is unavailable in this environment. Install manually via: dsh plugin add ${displaySpec}`),
         { code: 'bot/refused' },
       )
     }

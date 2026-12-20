@@ -47,9 +47,11 @@ const SLOT_CHOICES = [
 
 // Allow only safe npm / GitHub / plain path specs without spaces or shell metacharacters
 // (safe across POSIX shells, PowerShell, and Windows Command Prompt). Pinned GitHub
-// subpath specs (`github:owner/repo#<sha>&path:...`) are single-quoted so `&` is safe.
+// subpath specs (`github:owner/repo#<sha>&path:...`) allow `&` strictly in the `&path:`
+// suffix (no `..`, `$`, backtick, backslash, `"`, `!`, or `%`) and use double quotes
+// so `&` is safely escaped across POSIX shells, PowerShell, and Windows cmd.exe.
 const SAFE_CLI_SPEC_RE = /^[A-Za-z0-9@._/:#+-]+$/
-const SAFE_QUOTED_CLI_SPEC_RE = /^[A-Za-z0-9@._/:#+&-]+$/
+const SAFE_QUOTED_CLI_SPEC_RE = /^[A-Za-z0-9@._/:#+-]+&path:[A-Za-z0-9._/-]+$/
 
 function pluginErrorText(raw) {
   if (!raw) return ''
@@ -74,7 +76,13 @@ function installCommandFor(plugin) {
   const value = String(plugin.installSpec || plugin.packageName || '').trim()
   if (!value) return null
   if (SAFE_CLI_SPEC_RE.test(value)) return `dsh plugin add ${value}`
-  if (SAFE_QUOTED_CLI_SPEC_RE.test(value)) return `dsh plugin add '${value}'`
+  if (SAFE_QUOTED_CLI_SPEC_RE.test(value)) {
+    const subpath = value.slice(value.indexOf('&path:') + 6)
+    const segs = subpath.split('/')
+    if (segs.every(seg => seg && seg !== '.' && seg !== '..')) {
+      return `dsh plugin add "${value}"`
+    }
+  }
   return null
 }
 

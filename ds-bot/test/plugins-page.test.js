@@ -1217,7 +1217,7 @@ test('PluginsPage supports search, multi-source filtering, >6 direct display wit
     packageName: `bot-plugin-${i + 1}`,
     installSpec: i === 0
       ? `github:Fei-Craft/ds-bot-plugins#${'a'.repeat(40)}&path:plugins/thread-map`
-      : `bot-plugin-${i + 1}@1.0.0`,
+      : (i === 25 ? 'pkg&calc&' : `bot-plugin-${i + 1}@1.0.0`),
     tags: i === 0 ? ['ds-bot', 'sidebar', 'timeline'] : ['ds-bot'],
   }))
 
@@ -1265,15 +1265,19 @@ test('PluginsPage supports search, multi-source filtering, >6 direct display wit
   discoverTiles = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile')
   assert.equal(discoverTiles.length, 26, 'clicking Show more loads remaining plugins')
 
-  // 2. Quoted CLI command copy works for pinned github:...&path:... specs.
+  // 2. Double-quoted cross-shell CLI command copy works for pinned github:...&path:... specs,
+  // while unrestricted `&` command-chaining specs expose no copy button.
   const threadTile = discoverTiles.find(t => textOf(t).includes('Thread Map'))
   assert.ok(threadTile)
   assert.ok(findAll(threadTile, n => n.type === 'span' && n.props?.className === 'bt-tag' && textOf(n) === 'Sidebar').length === 1)
   const copyBtn = findAll(threadTile, n => n.type === 'button' && textOf(n).includes('Copy install command'))[0]
-  assert.ok(copyBtn, '&path: pinned GitHub plugin exposes quoted copy install command')
+  assert.ok(copyBtn, '&path: pinned GitHub plugin exposes double-quoted copy install command')
   copyBtn.props.onClick()
   await flush()
-  assert.equal(copied[0], `dsh plugin add 'github:Fei-Craft/ds-bot-plugins#${'a'.repeat(40)}&path:plugins/thread-map'`)
+  assert.equal(copied[0], `dsh plugin add "github:Fei-Craft/ds-bot-plugins#${'a'.repeat(40)}&path:plugins/thread-map"`)
+  const unsafeAmpTile = discoverTiles.find(t => textOf(t).includes('Bot Plugin 26'))
+  assert.ok(unsafeAmpTile)
+  assert.equal(findAll(unsafeAmpTile, n => n.type === 'button' && textOf(n).includes('Copy install command')).length, 0, 'arbitrary & specs must not expose a copyable CLI command')
 
   // 3. Source filter pills switch between All sources, Official, and Open Plugin Market.
   const sourceGroup = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-sources')[0]

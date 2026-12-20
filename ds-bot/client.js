@@ -96458,7 +96458,7 @@ var SLOT_CHOICES = [
   ["browser", "Browser slot"]
 ];
 var SAFE_CLI_SPEC_RE = /^[A-Za-z0-9@._/:#+-]+$/;
-var SAFE_QUOTED_CLI_SPEC_RE = /^[A-Za-z0-9@._/:#+&-]+$/;
+var SAFE_QUOTED_CLI_SPEC_RE = /^[A-Za-z0-9@._/:#+-]+&path:[A-Za-z0-9._/-]+$/;
 function pluginErrorText(raw) {
   if (!raw) return "";
   const text = String(raw).trim();
@@ -96481,7 +96481,13 @@ function installCommandFor(plugin) {
   const value = String(plugin.installSpec || plugin.packageName || "").trim();
   if (!value) return null;
   if (SAFE_CLI_SPEC_RE.test(value)) return `dsh plugin add ${value}`;
-  if (SAFE_QUOTED_CLI_SPEC_RE.test(value)) return `dsh plugin add '${value}'`;
+  if (SAFE_QUOTED_CLI_SPEC_RE.test(value)) {
+    const subpath = value.slice(value.indexOf("&path:") + 6);
+    const segs = subpath.split("/");
+    if (segs.every((seg) => seg && seg !== "." && seg !== "..")) {
+      return `dsh plugin add "${value}"`;
+    }
+  }
   return null;
 }
 function sourceKeyOf(plugin) {

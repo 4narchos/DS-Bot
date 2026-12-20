@@ -4,7 +4,7 @@ import { isIP } from 'node:net'
 import { lookup } from 'node:dns/promises'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
-import { connect as tlsConnect } from 'node:tls'
+import { checkServerIdentity, connect as tlsConnect } from 'node:tls'
 import { randomUUID } from 'node:crypto'
 import { accessSync, constants, statSync } from 'node:fs'
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
@@ -1062,7 +1062,12 @@ async function httpsGetViaProxy(urlText, proxyUrl, { dnsLookup = lookup, signal,
         return
       }
       if (head && head.length > 0) tunnelSocket.unshift(head)
-      const tlsSocket = tlsConnect({ socket: tunnelSocket, ...(servername ? { servername } : {}) })
+      const tlsSocket = tlsConnect({
+        socket: tunnelSocket,
+        ...(servername
+          ? { servername }
+          : { host: bareHost, checkServerIdentity: (_host, cert) => checkServerIdentity(bareHost, cert) }),
+      })
       activeTls = tlsSocket
       tlsSocket.on('error', err => finish(err))
       activeReq = httpsRequest({
