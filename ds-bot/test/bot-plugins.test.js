@@ -4362,16 +4362,21 @@ test('catalog-verified pinned Git plugins install with options.expected while En
       overrides: [],
     }],
   ])
+  const registeredHostTools = [{ name: 'list_bots' }]
+  let nextDisableReturnsRestart = false
   const pm = {
     async listBundles() { return [...bundles.values()] },
     async installBundle(spec, opts) {
       installCalls.push({ spec, opts })
-      const pkg = opts?.expected?.name ?? 'ds-headbot'
+      const atIdx = spec.startsWith('@') ? spec.indexOf('@', 1) : spec.indexOf('@')
+      const inferredPkg = atIdx > 0 ? spec.slice(0, atIdx) : spec
+      const pkg = opts?.expected?.name ?? inferredPkg
+      const inferredVer = atIdx > 0 ? spec.slice(atIdx + 1) : '1.0.0'
       bundles.set(pkg, {
         name: pkg,
         official: false,
         availability: 'profile',
-        version: opts?.expected?.version ?? '0.4.33',
+        version: opts?.expected?.version ?? inferredVer,
         enabled: opts?.enabled === false ? false : true,
         installed: true,
         removable: true,
@@ -4383,7 +4388,18 @@ test('catalog-verified pinned Git plugins install with options.expected while En
     },
     async setBundleEnabled(name, enabled) {
       const b = bundles.get(name)
-      if (b) b.enabled = enabled
+      if (enabled) {
+        if (b) b.enabled = true
+        if (name === 'private-workflow-pkg' && !registeredHostTools.some(t => t.name === 'community_workflow_run')) {
+          registeredHostTools.push({ name: 'community_workflow_run' })
+        }
+        return { application: 'applied' }
+      }
+      if (nextDisableReturnsRestart) {
+        if (b) b.enabled = false
+        return { application: 'restart-required', restartReason: 'no-hmr' }
+      }
+      if (b) b.enabled = false
       return { application: 'applied' }
     },
   }
@@ -4461,7 +4477,12 @@ test('catalog-verified pinned Git plugins install with options.expected while En
       },
       pluginDnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
     },
-    services: { pluginManager: pm },
+    services: {
+      pluginManager: pm,
+      tools: {
+        definitions: () => registeredHostTools.map(entry => ({ ...entry })),
+      },
+    },
   })
   t.after(() => hReg.stop())
   await hReg.rt.load()
@@ -4473,6 +4494,27 @@ test('catalog-verified pinned Git plugins install with options.expected while En
   assert.equal(regInstall.ok, true)
   assert.equal(installCalls[1].spec, 'private-workflow-pkg@1.4.0')
   assert.equal(installCalls[1].opts.registry, 'https://npm.example.org/')
+  assert.equal(bundles.get('private-workflow-pkg')?.enabled, true)
+  const installedPriv = regInstall.value.view.plugins.find(p => p.id === 'dsh:private-workflow-pkg')
+  assert.equal(installedPriv?.installed, true)
+  assert.equal(installedPriv?.active, true)
+  assert.equal(installedPriv?.supportsPerBot, true, 'runtime tool capture enables per-Bot control even without format:1 toolPrefixes')
+  assert.deepEqual(hReg.rt.state.plugins.bundleTools['private-workflow-pkg'], ['community_workflow_run'])
+
+  // 4. Per-Bot toggle masks runtime-captured tools for the disabled Bot.
+  await hReg.call('plugins-bot-toggle', { id: 'dsh:private-workflow-pkg', botId: 'bot-1', enabled: false })
+  assert.equal(hReg.rt.isPluginToolBlockedForBot('bot-1', 'community_workflow_run'), true)
+  assert.equal(hReg.rt.pluginDeniedRules('bot-1').exact.includes('community_workflow_run'), true)
+  await hReg.call('plugins-bot-toggle', { id: 'dsh:private-workflow-pkg', botId: 'bot-1', enabled: true })
+  assert.equal(hReg.rt.isPluginToolBlockedForBot('bot-1', 'community_workflow_run'), false)
+
+  // 5. Disabling a format:1 bundle with restart-required masks its captured tools until restart.
+  nextDisableReturnsRestart = true
+  const disabledRes = await hReg.call('plugins-toggle', { id: 'dsh:private-workflow-pkg', enabled: false })
+  assert.equal(disabledRes.ok, true)
+  assert.deepEqual(hReg.rt.state.plugins.knownTools['private-workflow-pkg'], ['community_workflow_run'])
+  assert.equal(hReg.rt.pluginDeniedRules('bot-1').exact.includes('community_workflow_run'), true)
+  assert.equal(hReg.rt.isPluginToolBlockedForBot('bot-1', 'community_workflow_run'), true)
 })
 
 test('catalog enforces official-only featured/verified trust boundary, case-insensitive format:1 exclusions, and bundled official vs community split', async () => {

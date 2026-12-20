@@ -662,8 +662,11 @@ export function installPluginManagerBridge(rt, api) {
             : 'applied'
         const restartReason = pmResult?.restartReason || pending?.reason || undefined
         const slotActive = item.slot ? nextView?.slots?.[item.slot]?.active : undefined
+        const hasMask = Boolean(item.packageName && api.hasToolMaskFor?.(item.packageName))
         const nextStep = application === 'restart-required'
-          ? `Tell the user to restart DS Bot to finish unloading ${item.packageName || item.id}${restartReason ? ` (${restartReason})` : ''}; its tools are hidden until restart.`
+          ? (hasMask
+            ? `Tell the user to restart DS Bot to finish unloading ${item.packageName || item.id}${restartReason ? ` (${restartReason})` : ''}; its tools are hidden until restart.`
+            : `Tell the user to restart DS Bot to finish unloading ${item.packageName || item.id}${restartReason ? ` (${restartReason})` : ''}; any tools it registered remain active until restart.`)
           : application === 'overridden'
             ? 'Saved, but a higher-priority layer such as the agent preset overrides this change; tell the user it is not in effect.'
             : undefined

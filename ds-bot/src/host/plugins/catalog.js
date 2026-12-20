@@ -785,7 +785,7 @@ function parseDshFormat1Registry(doc, { sourceId = 'custom', sourceName = 'Commu
       featured: false,
       verified: false,
       tags: cleanStringList(raw.metadata?.keywords, 12),
-      toolPrefixes: [],
+      toolPrefixes: cleanStringList(raw.toolPrefixes ?? raw.metadata?.toolPrefixes, 16),
       install: {
         packageName: pkgName,
         spec: resolved.spec,

@@ -89,7 +89,8 @@ function installCommandFor(plugin) {
 
 function sourceKeyOf(plugin) {
   if (!plugin) return 'official'
-  if (plugin.sourceId === 'bundled' || plugin.sourceId === 'official') return 'official'
+  if (plugin.sourceId === 'official') return 'official'
+  if (plugin.sourceId === 'bundled') return plugin.featured === true ? 'official' : 'bundled-community'
   if (plugin.sourceId === 'builtin' || plugin.sourceId === 'installed' || plugin.sourceId === 'runtime' || plugin.sourceId === 'custom') return null
   return plugin.sourceId || null
 }
@@ -372,7 +373,8 @@ function PluginTile({ plugin, singleBrowser = false, showSourceMeta = false, man
   const showConsentNeeded = Boolean(plugin.consentRequired && !plugin.killed && plugin.status !== 'unverifiable' && !unsupportedBlocked && !reservedCua)
   const fresh = useJustActivated(isActive)
   const unsupportedSuppressesConsentError = unsupportedBlocked && plugin.consentRequired && !plugin.killed && plugin.status !== 'unverifiable'
-  const sourceBadge = showSourceMeta && !plugin.installed && !plugin.slot && sourceKeyOf(plugin) && sourceKeyOf(plugin) !== 'official'
+  const tileSourceKey = sourceKeyOf(plugin)
+  const sourceBadge = showSourceMeta && !plugin.installed && !plugin.slot && tileSourceKey && tileSourceKey !== 'official' && tileSourceKey !== 'bundled-community'
     ? (plugin.sourceName || plugin.sourceId)
     : ''
   // Keep catalog tiles clean and scannable (matching Connectors): show a subtitle
@@ -436,9 +438,12 @@ function PluginDetailView({ plugin, bots, singleBrowser = false, managerAvailabl
   const homepageUrl = safeExternalUrl(plugin.homepage)
   const repoUrl = safeExternalUrl(plugin.repository)
 
-  const sourceLabel = sourceKeyOf(plugin) && sourceKeyOf(plugin) !== 'official'
-    ? (plugin.sourceName || plugin.sourceId)
-    : null
+  const sourceKey = sourceKeyOf(plugin)
+  const sourceLabel = sourceKey === 'bundled-community'
+    ? t('Community plugins')
+    : (sourceKey && sourceKey !== 'official'
+      ? (plugin.sourceName || plugin.sourceId)
+      : null)
   const metaParts = [
     pluginKindLabel(plugin.kind),
     plugin.version ? `v${plugin.version}` : null,
@@ -971,12 +976,17 @@ export function PluginsPage({ roster, actions, Section, Row, only = null, initia
 
   const availableSources = useMemo(() => {
     const map = new Map()
+    let hasThirdPartySource = false
     for (const p of plugins) {
       const key = sourceKeyOf(p)
-      if (!key || map.has(key)) continue
-      map.set(key, key === 'official' ? t('Official') : (p.sourceName || key))
+      if (!key) continue
+      if (key !== 'official' && key !== 'bundled-community') hasThirdPartySource = true
+      if (map.has(key)) continue
+      map.set(key, key === 'official'
+        ? t('Official')
+        : (key === 'bundled-community' ? t('Community plugins') : (p.sourceName || key)))
     }
-    if (map.size <= 1) return []
+    if (!hasThirdPartySource || map.size <= 1) return []
     return [['all', t('All sources')], ...map.entries()]
   }, [plugins])
 

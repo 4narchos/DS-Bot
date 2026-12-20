@@ -96869,7 +96869,8 @@ function installCommandFor(plugin) {
 }
 function sourceKeyOf(plugin) {
   if (!plugin) return "official";
-  if (plugin.sourceId === "bundled" || plugin.sourceId === "official") return "official";
+  if (plugin.sourceId === "official") return "official";
+  if (plugin.sourceId === "bundled") return plugin.featured === true ? "official" : "bundled-community";
   if (plugin.sourceId === "builtin" || plugin.sourceId === "installed" || plugin.sourceId === "runtime" || plugin.sourceId === "custom") return null;
   return plugin.sourceId || null;
 }
@@ -97142,7 +97143,8 @@ function PluginTile({ plugin, singleBrowser = false, showSourceMeta = false, man
   const showConsentNeeded = Boolean(plugin.consentRequired && !plugin.killed && plugin.status !== "unverifiable" && !unsupportedBlocked && !reservedCua);
   const fresh = useJustActivated(isActive);
   const unsupportedSuppressesConsentError = unsupportedBlocked && plugin.consentRequired && !plugin.killed && plugin.status !== "unverifiable";
-  const sourceBadge = showSourceMeta && !plugin.installed && !plugin.slot && sourceKeyOf(plugin) && sourceKeyOf(plugin) !== "official" ? plugin.sourceName || plugin.sourceId : "";
+  const tileSourceKey = sourceKeyOf(plugin);
+  const sourceBadge = showSourceMeta && !plugin.installed && !plugin.slot && tileSourceKey && tileSourceKey !== "official" && tileSourceKey !== "bundled-community" ? plugin.sourceName || plugin.sourceId : "";
   const subtitle = unsupportedSuppressesConsentError ? t("Not supported on this platform.") : plugin.error ? pluginErrorText(plugin.error) : unsupportedPlatform ? t("Not supported on this platform.") : plugin.status === "restart-required" ? t("Restart required") : sourceBadge;
   const tone = plugin.status === "error" || plugin.status === "unavailable" && (plugin.installed || plugin.desired || plugin.error) || plugin.killed || plugin.status === "unverifiable" || unsupportedPlatform || plugin.error && !showConsentNeeded ? "error" : plugin.status === "restart-required" || showConsentNeeded ? "warn" : void 0;
   const blockedTag = plugin.killed || showConsentNeeded || plugin.status === "unverifiable" || unsupportedPlatform;
@@ -97192,7 +97194,8 @@ function PluginDetailView({ plugin, bots, singleBrowser = false, managerAvailabl
   const offSet = (0, import_react94.useMemo)(() => new Set(plugin.offFor ?? []), [plugin.offFor]);
   const homepageUrl = safeExternalUrl(plugin.homepage);
   const repoUrl = safeExternalUrl(plugin.repository);
-  const sourceLabel = sourceKeyOf(plugin) && sourceKeyOf(plugin) !== "official" ? plugin.sourceName || plugin.sourceId : null;
+  const sourceKey = sourceKeyOf(plugin);
+  const sourceLabel = sourceKey === "bundled-community" ? t("Community plugins") : sourceKey && sourceKey !== "official" ? plugin.sourceName || plugin.sourceId : null;
   const metaParts = [
     pluginKindLabel(plugin.kind),
     plugin.version ? `v${plugin.version}` : null,
@@ -97806,12 +97809,15 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, only = nul
   );
   const availableSources = (0, import_react94.useMemo)(() => {
     const map = /* @__PURE__ */ new Map();
+    let hasThirdPartySource = false;
     for (const p of plugins) {
       const key = sourceKeyOf(p);
-      if (!key || map.has(key)) continue;
-      map.set(key, key === "official" ? t("Official") : p.sourceName || key);
+      if (!key) continue;
+      if (key !== "official" && key !== "bundled-community") hasThirdPartySource = true;
+      if (map.has(key)) continue;
+      map.set(key, key === "official" ? t("Official") : key === "bundled-community" ? t("Community plugins") : p.sourceName || key);
     }
-    if (map.size <= 1) return [];
+    if (!hasThirdPartySource || map.size <= 1) return [];
     return [["all", t("All sources")], ...map.entries()];
   }, [plugins]);
   (0, import_react94.useEffect)(() => {
