@@ -764,3 +764,108 @@ test('run_code defers steer yield while paused for approval and yields as soon a
   releaseTool()
   await new Promise(r => setTimeout(r, 50))
 })
+
+test('installBotCodeMode yields on steer arriving during approval pause even when rt.waitsForApproval is true', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-cm-steer-app-'))
+  const ctx = new Context()
+  t.after(async () => {
+    await ctx.fiber.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  await mountAgentLoopTestDependencies(ctx)
+  await provideWorkingDirectoryFixture(ctx, { cwd: dir })
+
+  const bot = { id: 'bot-s', name: 'Steer', codeMode: 'hybrid', capabilities: [], packs: [] }
+  const agent = {
+    id: 'sess-s',
+    inbox: { nextStep: [], nextTurn: [] },
+    session: { id: 'sess-s', header: { cwd: dir }, append: () => ({ seq: 0 }) },
+  }
+  const agentScope = createScope(ctx, agent)
+  agent.ctx = agentScope.ctx
+  t.after(() => agentScope.dispose())
+
+  let waitingForApproval = false
+  let rt
+  const fiber = ctx.plugin({
+    name: 'test-cm-steer-approval',
+    inject: codeMode.inject,
+    apply(child) {
+      rt = {
+        ctx: child,
+        home: dir,
+        state: { bots: { 'bot-s': bot }, capabilities: { items: {} } },
+        chatOwners: new Map([['sess-s', 'bot-s']]),
+        groupOwners: new Set(),
+        taskOwners: new Set(),
+        live: new Map([['sess-s', { turn: 1 }]]),
+        chatOf: id => (id === 'bot-s' ? 'sess-s' : undefined),
+        isBotSession: id => id === 'sess-s',
+        selfOf: id => (id === 'sess-s' ? 'bot-s' : id),
+        botOf: id => (id === 'bot-s' ? bot : undefined),
+        waitsForApproval: id => id === 'sess-s' && waitingForApproval,
+        onSaved: () => () => {},
+        warn: () => {},
+      }
+      installBotCodeMode(rt, { ctx: child, plugin: codeMode, config: codeMode.Config({ foregroundWaitMs: 60_000 }), defaultEnabled: false })
+    },
+  })
+  await fiber
+  t.after(() => fiber.dispose())
+
+  let releaseApproval
+  let releaseTool
+  const approvalReached = Promise.withResolvers()
+  const toolAfterApproval = Promise.withResolvers()
+  ctx.on('approval/request', async () => {
+    waitingForApproval = true
+    approvalReached.resolve()
+    await new Promise(r => { releaseApproval = r })
+    waitingForApproval = false
+    return { allowed: true }
+  })
+
+  ctx.tools.register(defineTool({
+    name: 'mcp__test__prod_gated',
+    description: 'Approval-gated slow tool via installBotCodeMode',
+    parameters: {},
+    output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+    async execute(_args, exec) {
+      await ctx.waterfall('approval/request', { agent: exec.agent, callId: exec.callId, signal: exec.signal }, () => ({ allowed: true }))
+      toolAfterApproval.resolve()
+      await new Promise(r => { releaseTool = r })
+      return 'prod-after-approval'
+    },
+  }))
+
+  rt.scopeCodeMode(agent)
+  const executor = ctx.tools.selectExecutor(agent)
+  assert.ok(executor instanceof CodeModeExecutor)
+
+  let settled = false
+  const runPromise = executor.execute({
+    calls: [call('run_code', { code: 'const out = await tools.mcp.test.prod_gated({}); text(out)' }, 'prod-steer-app-1')],
+    agent,
+    log: { turn: 1, step: 1 },
+    signal: new AbortController().signal,
+  }).then(res => { settled = true; return res })
+
+  await approvalReached.promise
+  assert.equal(rt.waitsForApproval('sess-s'), true)
+  const steerMsg = { id: 'u-prod-steer', role: 'user', content: [{ type: 'text', text: '先回复我' }], source: { kind: 'user' } }
+  agent.inbox.nextStep.push(steerMsg)
+  ctx.emit('agent/inbox/inserted', { agent, message: steerMsg })
+  await new Promise(r => setTimeout(r, 40))
+  assert.equal(settled, false, 'must not yield while paused for approval')
+
+  releaseApproval()
+  await toolAfterApproval.promise
+  const yielded = await runPromise
+  assert.equal(yielded.results[0].result.isError, false, textOf(yielded))
+  assert.match(textOf(yielded), /"status":"running"/)
+  assert.match(textOf(yielded), /"yieldedBy":"user_steer"/)
+  assert.equal(executor.manager.hasRunning('sess-s'), true, 'script must continue running in background')
+
+  releaseTool()
+  await new Promise(r => setTimeout(r, 50))
+})

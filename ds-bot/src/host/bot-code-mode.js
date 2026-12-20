@@ -302,7 +302,8 @@ export function installBotCodeMode(rt, { ctx: scopeCtx = rt.ctx, plugin, config 
       const activeInfo = entry?.info ?? entry?.claimed?.find(item => item?.silent !== true)
       if (rt.isHiddenBotWorkTurn?.(botId, activeInfo)) return false
       if (rt.isHandingOff?.(sessionId) || rt.mustIsolateHiddenWork?.(rt.botOf?.(botId), sessionId)) return false
-      if (rt.waitsForApproval?.(sessionId)) return false
+      // Do not gate on waitsForApproval: waitWithApprovalPause defers yielding via
+      // yieldPending while run.pauseDepth > 0 and yields as soon as approval resolves.
       return true
     }
     try {
