@@ -60,7 +60,7 @@ export function install(rt) {
   const privateOf = (sessionId) => sessionId !== undefined && rt.chatOwners.has(sessionId) && !rt.groupOwners.has(sessionId)
   const classicOf = (sessionId) => sessionId !== undefined && !rt.chatOwners.has(sessionId) && !rt.groupOwners.has(sessionId) && rt.agentOf?.(sessionId) !== undefined
   const cuttableOf = (sessionId) => privateOf(sessionId) || classicOf(sessionId)
-  const liveAgent = (sessionId) => ctx.get('agents')?.get(sessionId)
+  const liveAgent = (sessionId) => ctx.get?.('agents')?.get?.(sessionId)
 
   // Per-session state kept by the session/event listener below.
   const state = new Map()
