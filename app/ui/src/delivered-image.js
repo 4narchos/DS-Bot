@@ -222,8 +222,6 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
   const initialTarget = presentedFileTarget(actionUrl)
   const cacheKey = initialTarget ? `delivered:${initialTarget.sessionId}:${initialTarget.seq}:${initialTarget.index}` : null
   const initialCached = cacheKey ? previewImageCache.peek(cacheKey) : null
-  const initialRevRef = useRef(null)
-  initialRevRef.current = cacheKey ? previewImageCache.peekRev(cacheKey) : null
   const [srcState, setSrcState] = useState(() => ({ key: cacheKey, url: initialCached }))
   const [loadedSrc, setLoadedSrc] = useState(initialCached)
   const [decodedSrc, setDecodedSrc] = useState(null)
@@ -249,7 +247,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       pinnedRef.current = { key: null, src: null, rev: null }
       return undefined
     }
-    const rev = previewImageCache.peekRev(cacheKey) ?? initialRevRef.current
+    const rev = previewImageCache.peekRev(cacheKey, src)
     pinnedRef.current = { key: cacheKey, src, rev }
     return () => {
       if (pinnedRef.current.key === cacheKey && pinnedRef.current.src === src) {
@@ -285,7 +283,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       effectReleaseRef.current = fn
     }
     const evictStale = (knownVersion) => {
-      const sameRev = previewImageCache.peekRev(cacheKey) === knownVersion
+      const sameRev = previewImageCache.peekRev(cacheKey, pinnedRef.current.src) === knownVersion
       if (sameRev) previewImageCache.delete(cacheKey)
       if (sameRev || !previewImageCache.has(cacheKey)) {
         imageSizeCache.delete(cacheKey)
