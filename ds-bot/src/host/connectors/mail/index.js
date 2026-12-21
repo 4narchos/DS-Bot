@@ -789,6 +789,7 @@ export function install(rt, host) {
         const request = {
           id: randomUUID(),
           ...(exec.callId ? { callId: exec.callId } : {}),
+          ...(typeof exec.rootCallId === 'string' && exec.rootCallId !== '' && exec.rootCallId !== exec.callId ? { rootCallId: exec.rootCallId } : {}),
           sessionId: exec.agent?.id,
           account: account.id,
           to: String(args.to ?? ''), cc: String(args.cc ?? ''), bcc: String(args.bcc ?? ''),
@@ -860,9 +861,9 @@ export function install(rt, host) {
     }
   }
 
-  const tell = async (botId, text) => {
+  const tell = async (botId, text, callId, rootCallId) => {
     if (rt.botOf(botId) === undefined) return
-    await rt.deliver({ toId: botId, role: 'mail', text }).catch(error => rt.warn('ds-bot: mail note to %s failed: %s', botId, error))
+    await rt.deliver({ toId: botId, role: 'mail', text, ...(callId ? { callId } : {}), ...(rootCallId ? { rootCallId } : {}) }).catch(error => rt.warn('ds-bot: mail note to %s failed: %s', botId, error))
   }
 
   const applyRules = (patch) => {
@@ -1399,7 +1400,7 @@ export function install(rt, host) {
               request.settledAt = settledAt
             },
           })
-          if (!disposed) await tell(botId, `The user canceled sending "${snapshot.subject}". Nothing was sent.`)
+          if (!disposed) await tell(botId, `The user canceled sending "${snapshot.subject}". Nothing was sent.`, request.callId, request.rootCallId)
           return true
         }
 
@@ -1415,7 +1416,7 @@ export function install(rt, host) {
               request.settledAt = settledAt
             },
           })
-          if (!disposed) await tell(botId, `The account for "${snapshot.subject}" is gone, so nothing was sent.`)
+          if (!disposed) await tell(botId, `The account for "${snapshot.subject}" is gone, so nothing was sent.`, request.callId, request.rootCallId)
           return true
         }
 
@@ -1456,7 +1457,7 @@ export function install(rt, host) {
             },
           })
           if (!disposed) {
-            await tell(botId, `Sending "${snapshot.subject}" failed before dispatch: ${reasonText}. Nothing was sent. You can try mail_send again.`)
+            await tell(botId, `Sending "${snapshot.subject}" failed before dispatch: ${reasonText}. Nothing was sent. You can try mail_send again.`, request.callId, request.rootCallId)
           }
           return true
         }
@@ -1489,7 +1490,7 @@ export function install(rt, host) {
               request.settledAt = settledAt
             },
           })
-          if (!disposed) await tell(botId, `The account for "${snapshot.subject}" is gone, so nothing was sent.`)
+          if (!disposed) await tell(botId, `The account for "${snapshot.subject}" is gone, so nothing was sent.`, request.callId, request.rootCallId)
           return true
         }
 
@@ -1602,6 +1603,8 @@ export function install(rt, host) {
             await tell(
               botId,
               `Sending "${snapshot.subject}" failed after dispatch started: ${reasonText}. Delivery cannot be confirmed — check the Sent folder or ask the user before attempting to send again.`,
+              request.callId,
+              request.rootCallId,
             )
           }
           return true
@@ -1666,7 +1669,7 @@ export function install(rt, host) {
           else if (current === attemptedTarget) applySentTo(current)
         }
         if (!disposed) {
-          await tell(botId, `The user sent "${snapshot.subject}" to ${snapshot.to} from ${liveAccount.address}.`)
+          await tell(botId, `The user sent "${snapshot.subject}" to ${snapshot.to} from ${liveAccount.address}.`, request.callId, request.rootCallId)
         }
         return true
       } finally {

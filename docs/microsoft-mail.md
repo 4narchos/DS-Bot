@@ -15,7 +15,7 @@ DS Bot talks to Microsoft through one public app registration that you own. The 
 
 Do not create or paste a client secret: this is a public/native app using PKCE, and Microsoft rejects secret-based token requests from such registrations (`AADSTS700025`). DS Bot sends only the client ID. The Client ID is the public app identifier, not your mailbox password.
 
-The saved value lives in the Secrets vault under `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID` with host-only access (not `state.json` or the repository). Setting `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID` in the process environment also works and takes precedence over the vault value. The **Outlook** tab and **Sign in with Microsoft** button are always shown, like Gmail's; without a configured ID, pressing **Sign in with Microsoft** opens the guided setup instead of starting OAuth.
+The saved value lives in the Secrets vault under `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID` with host-only access (not `state.json` or the repository). Setting `DS_BOT_MICROSOFT_OAUTH_CLIENT_ID` in the process environment also works and takes precedence over the vault value. The **Outlook** tab and **Sign in with Microsoft** button are always shown, even without a configured ID. When no Client ID is configured, the form shows the guided setup panel, and pressing **Sign in with Microsoft** opens `https://entra.microsoft.com` to register the app instead of starting OAuth; Google's sign-in button appears only when the host has Google configured.
 
 ## Sign in
 
@@ -25,7 +25,7 @@ The app needs the delegated scopes `offline_access openid email profile User.Rea
 
 ## What is not included
 
-Calendar, contacts, Teams, shared mailboxes, and large-attachment upload sessions (raw messages are limited to 3 MB) are out of scope. A tenant that restricts app registrations or consent cannot use this provider; use IMAP with an app password there instead.
+Calendar, contacts, Teams, shared mailboxes, and large-attachment upload sessions (raw messages are limited to 3 MiB (3,145,728 bytes)) are out of scope. A tenant that restricts app registrations or consent cannot use this provider; use IMAP with an app password there instead.
 
 ## When sign-in stops working
 

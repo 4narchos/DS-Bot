@@ -56,14 +56,10 @@ function makeHome() {
 
 async function setup(t, makeFetch, mailConfig = {}) {
   const oldId = process.env.DS_BOT_MICROSOFT_OAUTH_CLIENT_ID
-  const oldSecret = process.env.DS_BOT_MICROSOFT_OAUTH_CLIENT_SECRET
   process.env.DS_BOT_MICROSOFT_OAUTH_CLIENT_ID = 'ms-client'
-  process.env.DS_BOT_MICROSOFT_OAUTH_CLIENT_SECRET = 'ms-client-secret'
   t.after(() => {
     if (oldId === undefined) delete process.env.DS_BOT_MICROSOFT_OAUTH_CLIENT_ID
     else process.env.DS_BOT_MICROSOFT_OAUTH_CLIENT_ID = oldId
-    if (oldSecret === undefined) delete process.env.DS_BOT_MICROSOFT_OAUTH_CLIENT_SECRET
-    else process.env.DS_BOT_MICROSOFT_OAUTH_CLIENT_SECRET = oldSecret
   })
   const ctx = fakeContext()
   const home = makeHome()
@@ -118,7 +114,8 @@ test('mail_search and mail_read work over Microsoft Graph with the stored token'
   assert.match(read, /Hi there/)
   const searchCall = calls.find(c => c.url.startsWith('https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?'))
   assert.equal(searchCall.authorization, 'Bearer ms-access')
-  assert.match(searchCall.url, /\$search=subject%3A%22Outlook%22|%24search=/)
+  const searchParams = new URLSearchParams(searchCall.url.split('?')[1])
+  assert.equal(searchParams.get('$search'), String.raw`"subject:\"Outlook\""`)
   assert.equal(calls.some(c => c.url.includes('oauth2.googleapis.com')), false)
 })
 
@@ -133,7 +130,8 @@ test('a Graph 401 refreshes the Microsoft token once and retries the call', asyn
       if (graphCalls === 1) return json({ error: { code: 'InvalidAuthenticationToken' } }, 401)
       return json({ value: [ROW] })
     }
-    calls.push({ url: href, body: init.body })
+    const headers = new Headers(init.headers ?? {})
+    calls.push({ url: href, method: init.method ?? 'GET', authorization: headers.get('authorization'), body: init.body })
     return graphFetch([])(url, init)
   })
   const listed = await tool(rt, 'mail_search').execute({}, exec('s2'))
@@ -145,6 +143,7 @@ test('a Graph 401 refreshes the Microsoft token once and retries the call', asyn
   const tokenBody = String(tokenCall.body ?? '')
   assert.match(tokenBody, /client_id=ms-client/)
   assert.doesNotMatch(tokenBody, /client_secret/)
+  assert.equal(tokenCall.authorization, null, 'public client token requests must not use an Authorization header')
   assert.equal(rt.secretValue(mailSecretName(ADDRESS, 'TOKEN')), 'ms-access-new')
   assert.equal(rt.secretValue(mailSecretName(ADDRESS, 'REFRESH')), 'ms-refresh-new')
 })

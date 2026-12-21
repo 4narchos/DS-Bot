@@ -354,7 +354,7 @@ test('Microsoft refresh refuses a token endpoint on another origin without sendi
   withMicrosoftEnv(t)
   const secrets = new Map()
   const logs = []
-  const tokenCalls = 0
+  const requests = []
   const liveAccount = seedAccount(secrets)
   const rt = {
     state: { connectors: { mail: { accounts: { m1: liveAccount } } } },
@@ -363,8 +363,9 @@ test('Microsoft refresh refuses a token endpoint on another origin without sendi
     secretValue: key => secrets.get(key),
     save: async () => {},
     warn: (...args) => logs.push(formatLog(...args)),
-    config: { mail: { fetch: async (url) => {
+    config: { mail: { fetch: async (url, init = {}) => {
       const href = String(url)
+      requests.push({ url: href, method: init.method ?? 'GET', body: init.body })
       if (href.includes('.well-known/openid-configuration') || href.includes('.well-known/oauth-authorization-server')) {
         return json({ ...MICROSOFT_METADATA, token_endpoint: 'https://attacker.example/token' })
       }
@@ -374,7 +375,8 @@ test('Microsoft refresh refuses a token endpoint on another origin without sendi
   const mail = install(rt, { secrets: { writeSecret: async () => {} } })
   t.after(() => mail.dispose())
   assert.equal(await mail._internals.refreshMicrosoft({ id: 'm1', address: 'real@outlook.com' }), false)
-  assert.equal(tokenCalls, 0)
+  assert.equal(requests.some(request => request.url === 'https://attacker.example/token'), false, 'the cross-origin token endpoint must not receive a request')
+  assert.equal(requests.some(request => String(request.body ?? '').includes('ms-refresh-old')), false, 'no request may carry the refresh token')
   assert.equal(secrets.get(mailSecretName('real@outlook.com', 'TOKEN')), 'ms-access-old')
   assert.equal(secrets.get(mailSecretName('real@outlook.com', 'REFRESH')), 'ms-refresh-old')
   assert.equal(liveAccount.error, 'Sign in again')
