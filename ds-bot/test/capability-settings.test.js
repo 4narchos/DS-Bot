@@ -316,13 +316,14 @@ test('a refused change goes through the existing error runner without changing t
   assert.equal(group.props.value, 'catalog')
 })
 
-test('CapabilitiesPage supports adding and re-importing Skill folder capabilities with immutable actions', async () => {
+test('CapabilitiesPage supports adding and re-importing Skill folder capabilities with immutable actions', async (t) => {
   const states = []
   const savedPayloads = []
   const deletedNames = []
   const directoryItem = { name: 'folder-guide', kind: 'skill', source: 'directory', description: 'Original desc', directory: '/tmp/skills/folder-guide' }
   // Effects run where renderPage renders, so a form that previews on open is exercised.
   let effects = []
+  t.after(() => { for (const cleanup of effects) cleanup() })
   const renderPage = (caps = [directoryItem]) => {
     for (const cleanup of effects) cleanup()
     effects = []

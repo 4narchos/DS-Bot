@@ -11,7 +11,7 @@ DS Bot 原先只能把单段 `SKILL.md` 正文文本保存进 `state.json`，依
 ## 已定的行为
 
 ### 1. 托管快照存储与限额校验证
-- **设置端导入与校验**：在 **设置 → 团队 → 共享能力** 选择 `Skill folder` 后，只读预览通道 `skill-directory-preview`（注册于 `capabilities` 域、`readOnly: true` 且仅限本机调用）先读取 `SKILL.md` frontmatter（`name`、`description`、`disable-model-invocation`、`user-invocable`、`metadata`、`whenToUse`）。
+- **设置端导入与校验**：在 **设置 → 工具 → 能力（Capabilities）** 选择 `Skill folder` 后，只读预览通道 `skill-directory-preview`（注册于 `capabilities` 域、`readOnly: true` 且仅限本机调用）先读取 `SKILL.md` frontmatter（`name`、`description`、`disable-model-invocation`、`user-invocable`、`metadata`、`whenToUse`）。
 - **复制入库与不可变快照**：确认保存时在写锁队列外完成一次性拷贝到 `<DSH_HOME>/bot/capability-skills/<bundleId>/`，随后原子切换元数据并在提交失败时清理 `.import-*` 临时目录。用户选择的根目录符号链接先 `realpath` 解析一次，但目录内部的符号链接、特殊文件与硬链接（`nlink > 1`）一律拒绝。
 - **容量与过滤**：跳过 `.git`、`node_modules`、`.DS_Store`、`__pycache__`、`.venv`、`dist`、`build`；限制最大深度 `8`、最多 `500` 个文件、单文件不超过 `5 MB`、总量不超过 `25 MB`。
 - **界面操作与自学习隔离**：`canBotEditCapability` 对目录技能返回 `false`，避免 Bot 自我改进写入；设置界面提供 **Re-import from folder** 与 **Remove**，不开放自由文本覆写。
